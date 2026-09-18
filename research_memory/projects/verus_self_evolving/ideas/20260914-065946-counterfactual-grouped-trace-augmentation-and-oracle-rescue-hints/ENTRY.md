@@ -1,11 +1,16 @@
 # Counterfactual grouped trace augmentation and oracle rescue hints
 
+> Scope update (2026-09-17): This is a historical proposal, superseded as the
+> active plan for this branch by the VeruSAGE full-context obfuscation entry.
+> Hindsight rescue and eight-trace batching are outside this branch's current
+> scope. No experiment result in this entry is retracted.
+
 ## Metadata
 
 - project: `verus_self_evolving`
 - kind: `ideas`
 - created_at: `2026-09-14T06:59:46Z`
-- status: `active`
+- status: `superseded for this branch`
 - verdict: conditional GO for a train-only pilot; not yet a downstream method
   claim
 
