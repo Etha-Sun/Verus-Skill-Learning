@@ -1,33 +1,46 @@
 # Current Research State
 
-## Counterfactual grouped trace augmentation and oracle rescue hints (2026-09-14)
+## VeruSAGE proof-oriented obfuscation exploration (2026-09-19)
 
-The proposed eight-trace augmentation plan is a conditional GO for a bounded
-train-only pilot, but batch grouping, obfuscation, rerunning, and hindsight
-hints must not be changed in one confounded experiment. The selected route is
-to create same-checkpoint control/rescue pairs: a teacher may see a known final
-proof and emit a bounded non-code strategy hint, while the executor sees only
-the frozen prefix and hint. Any deployable hint policy must later use observable
-prefix/verifier/history features and remain final-proof-blind.
+This branch now distinguishes lexical/cue obfuscation from proof-oriented
+obfuscation. Capture-avoiding renaming is a legitimate classical obfuscation,
+but it leaves the VC and a completed proof unchanged modulo symbols. It is a
+control for semantic-name and retrieval-cue dependence, not evidence that the
+theorem or SMT problem became harder. The substantive track will use
+certificate-backed predicate abstraction and logical/quantifier rewrites,
+followed later by conservative dependency and executable control/data-flow
+transformations.
 
-Final-proof similarity remains a verifier-gated, hindsight-only label; it is
-not an online trigger or primary endpoint. Eight is an engineering batch size,
-not an independent sample count. Obfuscation diagnoses surface-cue dependence
-but alpha-renaming alone does not establish memorization. The first gate is a
-matched four-arm rescue pilot on at least eight independent train task groups:
-no hint, generic stall notice, prefix-only critic, and bounded oracle hint,
-with dual-verifier solve and total cost to first pass as primary outcomes.
-Universal trace recoverability is not assumed.
+Every non-lexical variant now requires a separate, actor-hidden equivalence
+certificate: bidirectional proposition equivalence or extensional equality for
+specification changes, unchanged trusted assumptions, and relational
+observational equivalence for executable transformations. Verifying the
+transformed task and passing Lynette are necessary endpoint checks but do not
+establish source-to-transformed equivalence. ExVerus remains useful as a
+transformation catalogue and LLM proposal/repair workflow; its verification
+filter is not sufficient as our equivalence gate.
 
-Canonical assessment:
-`research_memory/projects/verus_self_evolving/ideas/20260914-065946-counterfactual-grouped-trace-augmentation-and-oracle-rescue-hints/ENTRY.md`.
+The revised paired design has clean, rename/cue, logical/definitional, and
+combined arms. The next action is an offline three-task train-only dry run
+across IR/AL/AC: implement a Verus-aware parser/scope/canonical-AST validator
+for renaming, then one predicate-abstraction rule with a generated Verus
+equivalence harness. No paid actor rollout starts before these gates pass on
+known verified endpoints. No PL transformer, certificate, transformed task,
+live rollout, or downstream skill result exists yet. A local Verus bundle was
+found but is not runnable in the current environment because its Rust toolchain
+and shared compiler libraries are absent.
+
+Canonical plan and supporting review:
+
+- `research_memory/projects/verus_self_evolving/ideas/20260917-080013-verusage-full-context-obfuscation-exploration/ENTRY.md`
+- `research_memory/projects/verus_self_evolving/literature/20260919-001522-obfuscation-equivalence-and-proof-difficulty-for-verusage/ENTRY.md`
 
 ## Two-task DeepSeek augmentation publication
 
 Reviewed report and core code: [docs/deepseekv4pro-augmentation-20260911](../docs/deepseekv4pro-augmentation-20260911/README.md). Three arms each have IR6 + AL2 continuations, all 24 final Verus/Lynette passes. No-F IR shows library-lemma reuse and quantifier rewriting versus the original witness route. Reference arms mainly retain the original strategy. Isolation differs across historical arms; pruned IR CP3 access issue remains unresolved. Training export and downstream SkillOpt benefit remain untested. Next: prepare audited optimizer inputs and evaluate grouped sampling under matched budgets. Only reviewed summaries, figures, selected proof code and contracts published; raw traces/ledgers and credentials stay external.
 
 
-Last updated: 2026-09-14
+Last updated: 2026-09-19
 
 ## Active Direction
 

@@ -1,0 +1,13 @@
+{
+  "title": "VeruSAGE proof-oriented obfuscation exploration",
+  "project": "verus_self_evolving",
+  "kind": "ideas",
+  "created_at": "2026-09-17T08:00:13",
+  "status": "active revised plan; equivalence gates defined; no implementation or run yet",
+  "links": [
+    "../../literature/20260919-001522-obfuscation-equivalence-and-proof-difficulty-for-verusage/ENTRY.md",
+    "https://arxiv.org/pdf/2603.25810",
+    "https://arxiv.org/pdf/2512.18436"
+  ],
+  "raw_data_read_only": true
+}

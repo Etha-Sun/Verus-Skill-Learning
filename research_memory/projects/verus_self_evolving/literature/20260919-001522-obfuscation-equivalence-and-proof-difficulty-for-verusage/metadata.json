@@ -1,0 +1,15 @@
+{
+  "title": "Obfuscation Equivalence and Proof Difficulty for VeruSAGE",
+  "project": "verus_self_evolving",
+  "kind": "literature",
+  "created_at": "2026-09-19T00:15:22",
+  "status": "reviewed; design decision recorded; no implementation or run yet",
+  "links": [
+    "https://arxiv.org/pdf/2603.25810",
+    "https://arxiv.org/pdf/2512.18436",
+    "https://arxiv.org/pdf/2510.03178",
+    "https://verus-lang.github.io/verus/guide/forall.html",
+    "https://github.com/AliveToolkit/alive2/blob/master/README.md"
+  ],
+  "raw_data_read_only": true
+}
