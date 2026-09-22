@@ -45,6 +45,21 @@ Full dependency-closure renaming remains a later name-resolution task. A
 read-only fixed-train inventory found supported candidates in 12/12 AC, 8/14
 AL, and 6/14 IR inputs; this is a selection audit, not endpoint admission.
 
+On 2026-09-22, the next proposed direction was clarified as proof-carrying
+LLM rewrites of entire spec functions or contracts, beyond the single fixed
+rule. The LLM may propose code and proof steps, but a separate trusted builder
+must construct the equivalence obligation from frozen source and candidate
+snapshots, check the unchanged trust/dependency interface, and independently
+verify the certificate. For spec functions, the obligation is pointwise or
+extensional equality; for changed contracts, it is precondition equivalence
+and postcondition equivalence under the original precondition. Proof-only body
+rewrites with identical contracts need fresh verification but do not create a
+new theorem. Executable rewrites require observational equivalence, including
+state, panic, and termination where applicable. This LLM proposal path is a
+design direction, not implemented. A standalone Verus smoke of two open spec
+functions (`x <= y && y <= x` versus `x == y`) and an independent equivalence
+lemma passed `1 verified, 0 errors`; it is not an obfuscation result.
+
 Canonical plan and supporting review:
 
 - `research_memory/projects/verus_self_evolving/ideas/20260917-080013-verusage-full-context-obfuscation-exploration/ENTRY.md`
