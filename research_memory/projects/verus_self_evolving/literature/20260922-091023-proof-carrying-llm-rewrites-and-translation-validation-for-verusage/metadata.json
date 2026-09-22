@@ -1,0 +1,15 @@
+{
+  "title": "Proof Carrying LLM Rewrites and Translation Validation for VeruSAGE",
+  "project": "verus_self_evolving",
+  "kind": "literature",
+  "created_at": "2026-09-22T09:10:23",
+  "status": "reviewed; architecture correction recorded; no general validator implemented",
+  "links": [
+    "https://arxiv.org/html/2605.22257",
+    "https://arxiv.org/html/2609.19583v1",
+    "https://arxiv.org/html/2406.03003v1",
+    "https://github.com/AliveToolkit/alive2",
+    "https://arxiv.org/html/2603.25810v2"
+  ],
+  "raw_data_read_only": true
+}

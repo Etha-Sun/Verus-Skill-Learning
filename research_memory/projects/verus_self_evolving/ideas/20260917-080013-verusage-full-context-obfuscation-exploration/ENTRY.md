@@ -154,8 +154,14 @@ expansion. The concrete route is:
    visibility, `open`/`closed`/`opaque`, `recommends`, reveal/hide/fuel, and
    trusted attributes. Implement restricted binder renaming after that. Full
    dependency-closure renaming remains later work.
-5. Allow an LLM to propose richer T3-T5 variants only after deterministic
-   validators for those families exist.
+5. Permit LLM-proposed whole `open spec fn` rewrites in a restricted frozen
+   context once a deterministic builder creates a source/target-specific
+   pointwise-equivalence obligation and a model-editable proof hole. This
+   follows certified theorem augmentation and Trivet-style translation
+   validation, rather than requiring a rewrite rule for every candidate.
+   Unrestricted contracts, dependency closures, and executable T5 changes
+   still require broader validators and remain later work. See the
+   [focused literature correction](../../literature/20260922-091023-proof-carrying-llm-rewrites-and-translation-validation-for-verusage/ENTRY.md).
 
 The matching local Verus toolchain is runnable. Development validation used
 Verus `0.2025.09.12.bb1f342` and `syn_verus 2.0.96`. The first reviewed AL

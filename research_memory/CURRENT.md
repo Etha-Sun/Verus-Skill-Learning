@@ -60,10 +60,25 @@ design direction, not implemented. A standalone Verus smoke of two open spec
 functions (`x <= y && y <= x` versus `x == y`) and an independent equivalence
 lemma passed `1 verified, 0 errors`; it is not an obfuscation result.
 
+The focused 2026-09-22 literature correction found a direct precedent for
+certified theorem augmentation (`What are the Right Symmetries for Formal
+Theorem Proving?`, 5,726 Lean variants with bidirectional certificates), and a
+strong pair-specific scaffold pattern (`Trivet`, LLM proof holes checked by
+Lean). LLMLift also has LLM-generated code plus equivalence proof/invariants.
+This changes the proposed next implementation from a closed catalogue of
+whitelisted rewrite rules to a restricted LLM-proposed `open spec fn` rewrite
+with deterministic equivalence-obligation construction. It does not license
+arbitrary Rust/Verus rewrites. The first pilot should freeze one `open spec fn`
+and its dependencies, generate a pointwise certificate with only the proof
+body model-editable, and use reviewed train endpoints plus a deliberately
+non-equivalent negative control. Literature and limits:
+`research_memory/projects/verus_self_evolving/literature/20260922-091023-proof-carrying-llm-rewrites-and-translation-validation-for-verusage/ENTRY.md`.
+
 Canonical plan and supporting review:
 
 - `research_memory/projects/verus_self_evolving/ideas/20260917-080013-verusage-full-context-obfuscation-exploration/ENTRY.md`
 - `research_memory/projects/verus_self_evolving/literature/20260919-001522-obfuscation-equivalence-and-proof-difficulty-for-verusage/ENTRY.md`
+- `research_memory/projects/verus_self_evolving/literature/20260922-091023-proof-carrying-llm-rewrites-and-translation-validation-for-verusage/ENTRY.md`
 - `research_memory/projects/verus_self_evolving/experiments/20260919-005823-certificate-gated-implication-obfuscation-prototype/ENTRY.md`
 
 ## Two-task DeepSeek augmentation publication
