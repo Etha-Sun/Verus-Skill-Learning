@@ -1,0 +1,11 @@
+[package]
+name = "verusage-obfuscator"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+proc-macro2 = { version = "1", features = ["span-locations"] }
+serde_json = "1"
+sha2 = "0.10"
+syn_verus = { path = "vendor/syn", features = ["full", "visit", "extra-traits"] }

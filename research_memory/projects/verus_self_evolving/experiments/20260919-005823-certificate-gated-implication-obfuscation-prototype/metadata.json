@@ -1,0 +1,12 @@
+{
+  "title": "Certificate-Gated Implication Obfuscation Prototype",
+  "project": "verus_self_evolving",
+  "kind": "experiments",
+  "created_at": "2026-09-19T00:58:23",
+  "status": "prototype implemented; AL three-way Verus smoke passed; no agent result",
+  "links": [
+    "../../../../../obfuscation-verusage/README.md",
+    "../../ideas/20260917-080013-verusage-full-context-obfuscation-exploration/ENTRY.md"
+  ],
+  "raw_data_read_only": true
+}

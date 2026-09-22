@@ -95,9 +95,13 @@ collections. Explicitly preserve or record quantifier triggers: triggers do not
 change mathematical truth, but they can change the VC's operational behavior.
 The certificate is construction evidence and is never actor-visible.
 
-For a proof target, the conjunction of assumptions and the conclusion must be
-equivalent. Merely proving both the old and new targets independently is not
-enough, because the new target could be weaker.
+For a proof target in frozen context `Γ`, with original `requires A; ensures Q`
+and transformed `requires A'; ensures Q'`, check `Γ ⊢ A <==> A'` and
+`Γ, A ⊢ Q <==> Q'` separately. Do not assume both preconditions, call either
+target, or reuse either target's ensures in the certificate; those shortcuts
+can make a strengthened precondition or circular argument pass. Merely proving
+both old and new targets independently is also insufficient because the new
+target could be weaker.
 
 ### E3: proof-environment equivalence
 
@@ -209,19 +213,20 @@ not the first priority even though it is central in ExVerus.
 
 ## PL Methods To Use
 
-No PL transformer or equivalence checker has been executed in this branch yet.
-The prior review proposed syntax-aware transformation but stopped before an
-implementation. The correct implementation route is:
+The first narrow PL transformer and checker have now been implemented. The
+reviewed implementation order is:
 
-1. **Parser and scope graph.** Parse Verus syntax with a Verus-capable Rust AST
-   frontend, build binder/reference links, and conservatively reject unsupported
-   macros or ambiguous resolution.
-2. **AST rewrite passes.** Implement one deterministic, typed family per pass:
-   alpha-renaming first, then transparent predicate factoring and a small
-   whitelist of propositional/quantifier rewrites. Do not use regex rewriting.
-3. **Per-instance translation validation.** Emit a certificate file for every
-   non-lexical transformation and verify it independently. This is more
-   practical initially than proving the transformer correct for all programs.
+1. **AST boolean rule.** Use matching `syn_verus` syntax to rewrite one selected
+   spec implication and freeze every byte outside its AST span. This avoids
+   claiming that parsing alone performs Rust name resolution.
+2. **Rule and instance validation.** Prove the boolean schema independently,
+   then bind the actual source/output pair with hashes and an exact structural
+   certificate. This is more practical initially than proving a transformer
+   correct for all programs.
+3. **Parser and scope graph.** Only after the rule pipeline works, build the
+   binder/reference machinery needed for a restricted renaming subset. Full
+   trait, associated-item, module, pattern, attribute, and macro resolution is
+   deferred rather than approximated with regex rewriting.
 4. **Dual endpoint validation.** Verify the transformed known proof with Verus
    and apply Lynette to the proof-repair boundary. Reject any contract drift,
    added trust, trivialized target, or certificate failure.
@@ -229,12 +234,11 @@ implementation. The correct implementation route is:
    propose a rewrite or repair a transformed known proof. The deterministic
    validator, not the model's explanation, decides admission.
 
-The VeruSAGE extraction log uses Verus AST information, which is useful for
-dependency closure, but the current repository has no implemented source
-obfuscation pass. A local Verus bundle was found during this review, but it is
-not runnable in the current environment because its required Rust toolchain and
-shared compiler libraries are absent. Therefore this review makes no claim that
-the example certificates have already been executed.
+The VeruSAGE extraction log uses Verus AST information for dependency closure.
+The matching local toolchain proved runnable after setting its bundled Rustup
+and Cargo roots. The first implication-rule prototype and one reviewed AL
+endpoint have now been machine-checked; this does not yet validate full-context
+renaming, wrapper extraction, or stronger logical transformations.
 
 ## Revised Experiment
 

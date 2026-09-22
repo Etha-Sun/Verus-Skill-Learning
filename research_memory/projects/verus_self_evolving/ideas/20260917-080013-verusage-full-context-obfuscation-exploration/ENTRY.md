@@ -6,7 +6,7 @@
 - kind: ideas
 - created_at: 2026-09-17T08:00:13
 - revised_at: 2026-09-19
-- status: revised research plan; no transformer, certificate, transformed task, or live result yet
+- status: first certificate-gated AST rule implemented and smoke-validated; no agent rollout yet
 
 ## Corrected Research Question
 
@@ -101,12 +101,16 @@ checks, not the certificate.
 
 ### Specification variants
 
-For every changed `requires`, `ensures`, invariant, or spec-function body, emit
-a separate module proving both directions or extensional equality. Preserve the
-same assumptions. Record triggers separately because equivalent formulas can
-produce very different SMT instantiation behavior. Reject weaker or stronger
-contracts, changed recommends/domain conditions, new axioms, `assume`, `admit`,
-or added `external_body` facts.
+For an original task `requires A; ensures Q` and transformed task
+`requires A'; ensures Q'`, freeze the dependency context `Γ` and separately
+establish `Γ ⊢ A <==> A'` and `Γ, A ⊢ Q <==> Q'`. Do not assume both
+preconditions at once, import the target implementations, call either target,
+or reuse their `ensures`; each can make a circular or vacuous certificate pass.
+For every changed invariant or spec-function body, prove both directions or
+extensional equality under the same frozen context. Record triggers separately
+because equivalent formulas can produce very different SMT instantiation
+behavior. Reject weaker or stronger contracts, changed recommends/domain
+conditions, new axioms, `assume`, `admit`, or added `external_body` facts.
 
 ### Executable variants
 
@@ -126,26 +130,38 @@ inverse map, and certificate never enter the evaluation workspace.
 
 ## PL Implementation Route
 
-No PL transformation was run in the earlier review or in this revision. The
-repository currently has no obfuscation pass. The proposed PL route is now
-concrete:
+The first PL transformation is now implemented below `obfuscation-verusage/`.
+After Astra review, the implementation order was narrowed: full Rust/Verus
+name resolution is not a credible first milestone because parsing alone does
+not resolve traits, associated items, modules, patterns, attributes, or macro
+expansion. The concrete route is:
 
-1. Parse Verus syntax with a Verus-capable Rust AST frontend and build a scoped
-   symbol table. Reject macros or paths whose resolution cannot be established.
-2. Implement deterministic AST-to-AST passes, beginning with T1 and then a
-   small whitelist of T2/T3 rules. Pretty-print from the transformed AST.
-3. Build a canonical alpha-equivalence checker for T1.
-4. Generate per-instance Verus equivalence harnesses for T2/T3. This follows
-   the translation-validation pattern used by Alive2: validate each produced
-   pair before trying to prove the transformer correct for all programs.
-5. Verify transformed known proofs and certificate modules. Audit contract and
-   trust inventories. Only then create actor inputs.
-6. Allow an LLM to propose richer T3-T5 variants in an ExVerus-style loop, but
-   accept them only through the deterministic gates above.
+1. Use the matching `syn_verus` AST to recognize one whitelisted boolean rule
+   in a spec body or `ensures`: `P ==> Q` to `!P || Q`. Freeze `requires`, proof
+   and executable bodies, attributes, and every byte outside the chosen AST
+   span. Reject comments or macros inside the selected span, source-observing
+   macros, and unknown attributes. Inventory and byte-freeze unrelated macros
+   elsewhere without claiming to expand or understand them.
+2. Prove the rewrite schema with an assumption-free lemma over arbitrary
+   booleans. Independently bind each instance with source/output hashes and an
+   exact structural certificate. This is rule proof plus instance validation,
+   not a general relational checker.
+3. Require nonzero successful Verus checks for the clean endpoint, transformed
+   endpoint, and rule certificate. Record exact parser, Verus, vstd/Z3 bundle,
+   hashes, and flags. Effective triggers are currently unobserved, so manifests
+   say so explicitly.
+4. Add wrapper extraction only after handling free variables, generics,
+   visibility, `open`/`closed`/`opaque`, `recommends`, reveal/hide/fuel, and
+   trusted attributes. Implement restricted binder renaming after that. Full
+   dependency-closure renaming remains later work.
+5. Allow an LLM to propose richer T3-T5 variants only after deterministic
+   validators for those families exist.
 
-A local Verus bundle was located, but it cannot run in the current environment
-because its required Rust toolchain and shared compiler libraries are absent.
-No example in this plan is reported as machine-checked yet.
+The matching local Verus toolchain is runnable. Development validation used
+Verus `0.2025.09.12.bb1f342` and `syn_verus 2.0.96`. The first reviewed AL
+endpoint, its transformed endpoint, and the independent rule certificate each
+passed with one verified function and zero errors. This is an engineering smoke
+result, not an agent-difficulty or data-augmentation result.
 
 ## Examples
 
@@ -213,9 +229,16 @@ The first dry run uses three task-disjoint examples from the fixed train split,
 one each from IR, AL, and AC. It transforms verified endpoints first and spends
 no model tokens. Admission requires all relevant equivalence gates, fresh Verus
 verification, unchanged trusted-assumption inventory, and no target
-trivialization. If the dry run works, strip the target proof and run the same
-actor, tool access, verifier release, sampling policy, wall-time, and token
-budget on C0-C3. All variants of a source task remain in one split.
+trivialization. Report all candidates, including equivalence rejection,
+endpoint failure, empty-proof verification, and repair-needed strata, so the
+admission filter is visible. If the dry run works, strip the target proof and
+run the same actor, tool access, verifier release, sampling policy, wall-time,
+and token budget on C0-C3. All variants of a source task remain in one split.
+
+All four arms use the same anonymous filenames, path exposure, and provenance
+masking. C1 changes identifier cues in addition to that common baseline. C2
+uses one rule family and fixed transform count/selection policy per comparison;
+C3 fixes composition order and seeds. Record prompt/token length separately.
 
 Report these separately:
 
@@ -225,17 +248,24 @@ Report these separately:
 - tokens, verifier calls, wall time, proof size, dependency use, and strategy;
 - paired per-source deltas, with source tasks as the independent units.
 
-A C1 drop supports a cue-sensitivity claim. A C2 drop, after equivalence passes,
-supports a representation-sensitive proof-search claim. An obfuscated-training
-gain must later transfer to task-disjoint clean and obfuscated evaluation before
-it supports any data-augmentation benefit claim.
+A repeated paired C1 drop supports a cue-sensitivity claim; one three-task
+pilot only demonstrates feasibility. A C2 drop, after equivalence passes,
+supports a representation-sensitive proof-search claim. The implication rule
+may be normalized away by Verus/VIR/Z3; until VIR/AIR/SMT or resource evidence
+shows otherwise, it is a pipeline smoke transformation rather than a claim of
+stronger proof obfuscation. An obfuscated-training gain must later transfer to
+task-disjoint clean and obfuscated evaluation before it supports any
+data-augmentation benefit claim.
 
 ## Immediate Deliverable
 
-The next bounded implementation is an offline three-task manifest plus T1
-parser/scope/canonical-AST validator, followed by one T2 predicate-abstraction
-rule and its generated equivalence harness. Do not start paid agent rollouts
-until these gates work on verified endpoints.
+The first bounded implementation is complete: a fail-closed implication
+rewriter, exact per-instance structural manifest, assumption-free Verus rule
+certificate, and three-way validation runner. The next action is to locate one
+reviewed verified endpoint each for IR and AC, run the same offline gate under
+`VERUS_SKILL_RUN_ROOT`, and audit whether the rule survives into VIR/AIR/SMT.
+Do not start paid agent rollouts before the three-project dry run and normalized
+VC audit complete.
 
 No raw benchmark, sealed data, historical run, or generated output was modified
 in this review.

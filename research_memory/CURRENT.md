@@ -21,19 +21,35 @@ transformation catalogue and LLM proposal/repair workflow; its verification
 filter is not sufficient as our equivalence gate.
 
 The revised paired design has clean, rename/cue, logical/definitional, and
-combined arms. The next action is an offline three-task train-only dry run
-across IR/AL/AC: implement a Verus-aware parser/scope/canonical-AST validator
-for renaming, then one predicate-abstraction rule with a generated Verus
-equivalence harness. No paid actor rollout starts before these gates pass on
-known verified endpoints. No PL transformer, certificate, transformed task,
-live rollout, or downstream skill result exists yet. A local Verus bundle was
-found but is not runnable in the current environment because its Rust toolchain
-and shared compiler libraries are absent.
+combined arms. Astra review found no user-level decision blocker, but required
+two corrections: certificates must prove precondition and postcondition
+equivalence without calling either target or borrowing its ensures, and full
+Rust/Verus name resolution must not be approximated with token rewriting.
+
+The first fail-closed PL prototype is now implemented under
+`obfuscation-verusage/`. It uses `syn_verus` to apply one rule in a spec body or
+`ensures`, `P ==> Q` to `!P || Q`; freezes every byte outside the selected AST
+span; emits a hash-bound structural manifest; proves the assumption-free rule
+schema separately; and requires nonzero successful Verus runs for clean,
+transformed, and the canonical rule certificate. Nine Rust tests and five validation-runner
+tests pass. A reviewed AL verified endpoint smoke also passed all three Verus
+checks with one verified function and zero errors on Verus
+`0.2025.09.12.bb1f342`. Outputs remain in `/tmp`, not the repository.
+
+This establishes the validator pipeline only. The rule may be normalized away
+before SMT, effective triggers are unobserved, and no actor rollout or
+data-augmentation result exists. Next: locate reviewed verified IR and AC train
+endpoints, run the offline gate under `VERUS_SKILL_RUN_ROOT`, and inspect
+VIR/AIR/SMT or resource evidence before describing the rule as proof-hardening.
+Full dependency-closure renaming remains a later name-resolution task. A
+read-only fixed-train inventory found supported candidates in 12/12 AC, 8/14
+AL, and 6/14 IR inputs; this is a selection audit, not endpoint admission.
 
 Canonical plan and supporting review:
 
 - `research_memory/projects/verus_self_evolving/ideas/20260917-080013-verusage-full-context-obfuscation-exploration/ENTRY.md`
 - `research_memory/projects/verus_self_evolving/literature/20260919-001522-obfuscation-equivalence-and-proof-difficulty-for-verusage/ENTRY.md`
+- `research_memory/projects/verus_self_evolving/experiments/20260919-005823-certificate-gated-implication-obfuscation-prototype/ENTRY.md`
 
 ## Two-task DeepSeek augmentation publication
 

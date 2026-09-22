@@ -1,5 +1,13 @@
 [
   {
+    "created_at": "2026-09-19T00:58:23",
+    "project": "verus_self_evolving",
+    "kind": "experiments",
+    "title": "Certificate-Gated Implication Obfuscation Prototype",
+    "status": "prototype implemented; AL three-way Verus smoke passed; no agent result",
+    "path": "projects/verus_self_evolving/experiments/20260919-005823-certificate-gated-implication-obfuscation-prototype/ENTRY.md"
+  },
+  {
     "created_at": "2026-09-19T00:15:22",
     "project": "verus_self_evolving",
     "kind": "literature",
