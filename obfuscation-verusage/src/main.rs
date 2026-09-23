@@ -1,4 +1,5 @@
 use serde_json::{json, Value};
+mod boolean;
 use sha2::{Digest, Sha256};
 use std::env;
 use std::fs;
@@ -609,6 +610,7 @@ fn path_arg(value: Option<String>) -> PathBuf {
 fn run() -> Result<(), String> {
     let mut args = env::args().skip(1);
     match args.next().as_deref() {
+        Some(command) if command.starts_with("bool-") => boolean::cli(command, args.collect()),
         Some("inventory") => {
             let source = path_arg(args.next());
             if args.next().is_some() {

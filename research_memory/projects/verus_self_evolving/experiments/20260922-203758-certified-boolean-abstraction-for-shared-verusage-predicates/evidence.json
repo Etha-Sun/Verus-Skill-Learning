@@ -1,0 +1,118 @@
+{
+  "clean_endpoint_lines": 4863,
+  "external_model_calls": 0,
+  "method": "certified_boolean_abstraction",
+  "original_fixture_sha256": "e41f6d57344623cb6744789abf81718320557ebed40419795aff2cec30fab400",
+  "proof_difficulty": "unmeasured",
+  "raw_sources_unchanged": true,
+  "status": "passed",
+  "steps": [
+    {
+      "atoms": 5,
+      "certificate_sha256": "75847dee33087976ccc59be59e4ad0d42b42213495dbe8e40c119be8ebbcdc9f",
+      "expression_bytes_after": 496,
+      "expression_bytes_before": 314,
+      "function": "request_sent_by_controller_with_key",
+      "output_sha256": "81a792d3a10804927249c6ae98c00ea029cc81922594517036555b56b8970318",
+      "source_sha256": "21ad0552f8338f3315a88042ead8c4d3ecf465cf7d5493dd0f6ef85f5e07a4df",
+      "valuations": 32,
+      "verification": {
+        "clean_endpoint": {
+          "errors": 0,
+          "verified": 2
+        },
+        "equivalence_certificate": {
+          "errors": 0,
+          "verified": 1
+        },
+        "transformed_endpoint": {
+          "errors": 0,
+          "verified": 2
+        },
+        "typed_atoms": {
+          "errors": 0,
+          "verified": 2
+        }
+      }
+    },
+    {
+      "atoms": 8,
+      "certificate_sha256": "d069d6ff221d85386774dde5a1679d54d6c5cf3e17912fd992bcd392235be98c",
+      "expression_bytes_after": 1317,
+      "expression_bytes_before": 1374,
+      "function": "resp_msg_matches_req_msg",
+      "output_sha256": "e5f2939efec6900084b5ebeb6cb4d44d81bea2272352c7596b6a32d056d09fc2",
+      "source_sha256": "81a792d3a10804927249c6ae98c00ea029cc81922594517036555b56b8970318",
+      "valuations": 256,
+      "verification": {
+        "clean_endpoint": {
+          "errors": 0,
+          "verified": 2
+        },
+        "equivalence_certificate": {
+          "errors": 0,
+          "verified": 1
+        },
+        "transformed_endpoint": {
+          "errors": 0,
+          "verified": 2
+        },
+        "typed_atoms": {
+          "errors": 0,
+          "verified": 2
+        }
+      }
+    },
+    {
+      "atoms": 3,
+      "certificate_sha256": "bdc9ddf9e16550e4a88819592f814a0e30742963a8ffcd00514045861e3f8f91",
+      "expression_bytes_after": 336,
+      "expression_bytes_before": 262,
+      "function": "has_pending_req_msg",
+      "output_sha256": "8e7a2c644ae1638036707e9423468c1c61a384faf735cc959e753c6863db679d",
+      "source_sha256": "e5f2939efec6900084b5ebeb6cb4d44d81bea2272352c7596b6a32d056d09fc2",
+      "valuations": 8,
+      "verification": {
+        "clean_endpoint": {
+          "errors": 0,
+          "verified": 2
+        },
+        "equivalence_certificate": {
+          "errors": 0,
+          "verified": 1
+        },
+        "transformed_endpoint": {
+          "errors": 0,
+          "verified": 2
+        },
+        "typed_atoms": {
+          "errors": 0,
+          "verified": 2
+        }
+      }
+    }
+  ],
+  "tests": {
+    "python_passed": 13,
+    "rust_passed": 15
+  },
+  "train_inventory": {
+    "AC": {
+      "eligible_files": 10,
+      "files": 12,
+      "sites": 64
+    },
+    "AL": {
+      "eligible_files": 0,
+      "files": 14,
+      "sites": 0
+    },
+    "IR": {
+      "eligible_files": 1,
+      "files": 14,
+      "sites": 1
+    }
+  },
+  "verus_version": "0.2025.09.12.bb1f342",
+  "wrong_formula_rejected": true
+}

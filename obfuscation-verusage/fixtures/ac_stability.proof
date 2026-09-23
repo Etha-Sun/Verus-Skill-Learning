@@ -1,0 +1,6 @@
+    stable_spec_is_stable(cluster, controller_id);
+    stable_and_temp(stable_spec(cluster, controller_id), assumption_and_invariants_of_all_phases(vrs, cluster, controller_id));
+    stable_and_temp(stable_spec(cluster, controller_id), invariants(vrs, cluster, controller_id));
+    assert forall |i: nat| 0 <= i <= 5 implies valid(stable(#[trigger] stable_spec(cluster, controller_id).and(spec_before_phase_n(i, vrs, cluster, controller_id)))) by {
+        stable_and_temp(stable_spec(cluster, controller_id), spec_before_phase_n(i, vrs, cluster, controller_id));
+    }

@@ -1,5 +1,52 @@
 # Current Research State
 
+## Certified shared-predicate obfuscation (2026-09-22)
+
+Implemented `obfuscation-verusage/src/boolean.rs`: a model may propose any
+bounded Boolean composition of frozen domain atoms, and a trusted builder
+reconstructs the exact code edit and an independent assumption-free equivalence
+lemma. The runnable generator uses Shannon cofactors and inverted branches;
+the proposal grammar also admits other equivalent formulas. This is a project
+engineering contribution, not a claim that Boolean abstraction is a new PL
+algorithm. No external model call was made.
+
+Admission requires exact artifact regeneration, exhaustive independent-atom
+equality, bool-type witnesses for every atom, and four nonzero Verus checks:
+clean endpoint, type witness, standalone certificate, transformed endpoint.
+The certificate imports no benchmark target or trusted proof stubs. Endpoint
+verification retains the benchmark's frozen trust assumptions. The certificate
+is replayable Verus proof source plus structural evidence, not a kernel-checked
+proof object for arbitrary Rust transformations.
+
+The train-only pilot completed the copied AC stability proof without adding
+assumptions, then sequentially restructured three shared predicates in the
+4,863-line endpoint: `request_sent_by_controller_with_key` (5 atoms),
+`resp_msg_matches_req_msg` (8), `has_pending_req_msg` (3). Every step passed:
+clean/type/transformed 2 verified, 0 errors; certificate 1 verified, 0 errors.
+A non-Shannon custom JSON proposal passed the same gate; a false equivalence
+was rejected. Fifteen Rust and thirteen Python tests pass, including artifact
+substitution, stale source, scope-sensitive patterns and rejection behavior.
+
+Inventory coverage is 10/12 AC train files (64 sites), 0/14 AL, and 1/14 IR
+(one site). This narrow implementation handles expression-only Boolean spec
+bodies, not arbitrary functions, executable state, or temporal-predicate
+extensionality. It establishes equivalent rewrites and engineering feasibility;
+normalized VC differences, effective triggers, proof difficulty, actor solve
+rate and training benefit remain unmeasured. The smoke target uses frozen
+trusted lemmas, so it does not demonstrate that the changed predicates make a
+proof harder. Next: select train targets that unfold these predicates, inspect
+VC changes, and evaluate paired proof reconstruction before exporting tasks.
+
+Code and reproducible commands: `obfuscation-verusage/BOOLEAN_REWRITES.md`.
+Reviewed record:
+`research_memory/projects/verus_self_evolving/experiments/20260922-203758-certified-boolean-abstraction-for-shared-verusage-predicates/ENTRY.md`.
+Full development outputs are below the explicitly configured temporary
+`VERUS_SKILL_RUN_ROOT`, run name `certified-predicate-pilot`; compact evidence
+and a reproducible proof patch are tracked. All 40 train source hashes were
+unchanged; no raw/sealed data or historical runs were modified. Work is on the
+isolated `feat/obfuscation-certified-predicates` branch; the main workspace was
+not switched.
+
 ## VeruSAGE proof-oriented obfuscation exploration (2026-09-19)
 
 This branch now distinguishes lexical/cue obfuscation from proof-oriented
@@ -56,7 +103,8 @@ and postcondition equivalence under the original precondition. Proof-only body
 rewrites with identical contracts need fresh verification but do not create a
 new theorem. Executable rewrites require observational equivalence, including
 state, panic, and termination where applicable. This LLM proposal path is a
-design direction, not implemented. A standalone Verus smoke of two open spec
+design direction at that point; the Boolean subset is now implemented above.
+A standalone Verus smoke of two open spec
 functions (`x <= y && y <= x` versus `x == y`) and an independent equivalence
 lemma passed `1 verified, 0 errors`; it is not an obfuscation result.
 

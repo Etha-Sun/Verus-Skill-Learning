@@ -1,0 +1,12 @@
+{
+  "title": "Certified Boolean Abstraction for Shared VeruSAGE Predicates",
+  "project": "verus_self_evolving",
+  "kind": "experiments",
+  "created_at": "2026-09-22T20:37:58",
+  "status": "implemented; three certified shared-predicate rewrites on 4863-line AC endpoint; no hardness claim",
+  "links": [
+    "../../../../../obfuscation-verusage/BOOLEAN_REWRITES.md",
+    "evidence.json"
+  ],
+  "raw_data_read_only": true
+}

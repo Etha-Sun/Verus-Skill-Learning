@@ -1,7 +1,14 @@
 # VeruSAGE obfuscation prototype
 
-This directory contains the first fail-closed implementation from the
-proof-oriented obfuscation plan. Its only transformation is:
+This directory implements certificate-gated VeruSAGE obfuscation. The current
+method, **certified Boolean abstraction**, rewrites the complete Boolean
+composition of a shared specification function. It accepts bounded JSON
+proposals from a model or a deterministic branch-restructuring generator,
+freezes the original business predicates, and builds an independent equivalence
+certificate for each pair. A 4,863-line AC endpoint passed three sequential
+shared-function rewrites. See [the method, examples and commands](BOOLEAN_REWRITES.md).
+
+The original single-rule prototype remains available as a baseline:
 
 ```text
 P ==> Q  ->  !(P) || (Q)

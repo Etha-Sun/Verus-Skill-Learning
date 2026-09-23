@@ -1,5 +1,13 @@
 [
   {
+    "created_at": "2026-09-22T20:37:58",
+    "project": "verus_self_evolving",
+    "kind": "experiments",
+    "title": "Certified Boolean Abstraction for Shared VeruSAGE Predicates",
+    "status": "implemented; three certified shared-predicate rewrites on 4863-line AC endpoint; no hardness claim",
+    "path": "projects/verus_self_evolving/experiments/20260922-203758-certified-boolean-abstraction-for-shared-verusage-predicates/ENTRY.md"
+  },
+  {
     "created_at": "2026-09-22T09:10:23",
     "project": "verus_self_evolving",
     "kind": "literature",
