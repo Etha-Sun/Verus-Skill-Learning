@@ -59,9 +59,23 @@ def mark_rlimit_attrs(text: str) -> tuple[str, dict[int, int]]:
     return RLIMIT_ATTR.sub(sub, text), real
 
 
+# When True, build_script adds an empty query before the first function of
+# every log, owned by "__setup__". Z3 internalizes the module's declarations and
+# axioms at the first check-sat, so without the probe that cost is charged to
+# whichever function comes first (README 9.4). The probe is unsat so the replay
+# still treats every answer as unsat; it absorbs the same setup cost as a
+# satisfiable empty query (0.093 vs 0.094 units on one Anvil module).
+SETUP_PROBE = False
+
+
 def build_script(log_text: str, cap: float | None,
                  real: dict[int, int] | None = None) -> tuple[str, list[str | None]]:
     real = real or {1: DEFAULT_UNITS}
+    if SETUP_PROBE:
+        i = log_text.find(";; Function-Def")
+        if i >= 0:
+            log_text = log_text[:i] + (";; Function-Def __setup__\n(push)\n(declare-const __setup_p Bool)\n"
+                                   "(assert (and __setup_p (not __setup_p)))\n(check-sat)\n(pop)\n") + log_text[i:]
     out, owners, owner = [], [], None
     for ln in log_text.splitlines():
         s = ln.strip()

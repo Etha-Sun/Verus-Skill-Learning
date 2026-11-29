@@ -145,7 +145,10 @@ def main() -> None:
     ap.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2, 3, 4])
     ap.add_argument("--workers", type=int, default=16)
     ap.add_argument("--projects", nargs="*", default=list(PREFIX.values()))
+    ap.add_argument("--setup-probe", action="store_true",
+                    help="charge each module's solver setup to __setup__, not to its first function")
     a = ap.parse_args()
+    fast_cost.SETUP_PROBE = a.setup_probe
     fns = [f for f in pick(a.per_project) if f["project"] in a.projects]
     print("functions", len(fns), {p: sum(f["project"] == p for f in fns) for p in a.projects}, flush=True)
     res = json.loads(a.out.read_text()) if a.out.exists() else {}
@@ -172,7 +175,11 @@ def main() -> None:
         crate = REPOS / PROJECTS[f["project"]]["crate"]
         r = repo_cost(f["project"], f["rel"], (crate / f["rel"]).read_text(), f["module"], f["fn"],
                       None, 1800, seed=sd)
-        return r.get("rlimit") if r.get("success") else None
+        if not r.get("success"):
+            return None
+        if fast_cost.SETUP_PROBE:
+            return r["functions"].get(f["fn"])
+        return r.get("rlimit")
 
     with ThreadPoolExecutor(a.workers) as ex:
         for i, (j, v) in enumerate(zip(todo, ex.map(run, todo))):

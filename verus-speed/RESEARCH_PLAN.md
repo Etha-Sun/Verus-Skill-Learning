@@ -16,7 +16,7 @@ the resident patch to 0.2026.11.02.
 |---|---|---|
 | C1. In LLM proving loops most verifier time is fixed per-call cost and whole-crate front end, not SMT. A resident verifier removes the fixed cost without changing verdicts; a body-stub slice is a fast filter whose verdict matched the full in-repository check in every tested case, with the final verdict still from a full check. | primary | single files: 0.53x / 0.49x (old Verus, 1048 compared, 0 mismatches) and 0.41x / 0.35x (newer, 661, 0); repository single-function: slice fast path 0.25-0.52x on 7 projects, 81/81 and 44/44 non-trivial agreement |
 | C2. Acceptance checks used by Verus proof benchmarks have holes and false rejections; a cheap structural check removes the ones we know of at negligible cost. | supporting | VeruSAGE's check: 45 synthetic cheats through, 55/101 honest and 7/306 real finals rejected; ours: 0, 35/101, 1/306 (README 8.4); the audit found a hole in our own first version (path-qualified `builtin::admit()`), now closed; the cheat set is synthetic and finite, so "closes all holes" is not claimed |
-| M. Proof cost depends on context (extracted task, function alone in its repository, full check), so costs measured on extracted tasks mislead. | supporting measurement | shown on NRKernel and Anvil; needs a noise floor and more projects |
+| M (revised 11-29). Per-function proof cost moves between contexts (task, alone in repository, full check) by up to about 2x either way although the average shift is under 8%; single-function costs that include module solver setup are dominated by it for light functions. | supporting measurement | 3 projects, 45 functions, 5 seeds, setup separated (README 9.4) |
 
 ## Storyline
 
@@ -81,10 +81,9 @@ long-run memory (README 9.1-9.2), B3 slicer (8.3), B4 with real trajectory
 finals (8.4), B5 noise floor on 3 projects (9.4), hoisting tool (9.3,
 negative for speed).
 Next:
-1. Check the full-check attribution behind 9.4 (per-query costs of one module
-   alone vs in the full run) before using M in a paper.
-2. Same B2 sweep on Verus 0.2026.11.02.
-3. ARIS `result-to-claim` on C1, C2, M; narrative report for a paper decision.
+Done since: full-check attribution checked (9.4: setup accounting), B2 on
+0.2026.11.02 (9.5).
+1. ARIS `result-to-claim` on C1, C2, M; narrative report for a paper decision.
 
 ## Paper options (decide after step 6)
 

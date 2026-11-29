@@ -577,7 +577,7 @@ becomes a call. Exact cost by log replay, 3 seeds (`assert_lemma_eval.py`).
 
 45 functions (15 each from NRKernel, Anvil controller, IronKV) whose body is
 identical in the VeruSAGE task and the repository; exact rlimit on seeds 0-4
-in three contexts.
+in three contexts. First pass, with module setup left in the cost:
 
 | Pair | Functions | Geomean ratio of medians | Range | Outside both seed ranges |
 |---|---|---|---|---|
@@ -587,15 +587,48 @@ in three contexts.
 
 - Seed noise is small: median coefficient of variation 0.1% (task), 0.0%
   (alone), 0.5% (full); NRKernel 2.8% / 0.5% / 3.9%.
-- So context changes cost far beyond seed noise: the same body costs about
-  1.2x more checked alone in its repository than in the extracted task, and
-  in the full check it is attributed much less. Likely cause (not yet
-  checked): functions of a module share one solver process, so per-query
-  attribution moves shared setup cost to whichever query pays it first.
-- Caveats: 18 functions failed the alone measurement (selector ambiguity or
-  failure; 8 NRKernel, 10 IronKV); the full-check cost is matched by function
-  name, so same-named functions in different modules are summed; the largest
-  full/alone gaps are on light functions (0.1-0.3 rlimit units).
+- **Most of this is solver-setup accounting, not proof cost.** Z3 internalizes
+  a module's declarations and axioms at the first check-sat of a log, and the
+  replay charged that to whichever function came first. In one Anvil lemma
+  checked alone, 0.093 of 0.104 units were setup (an unsat empty probe query
+  placed before the first function absorbs it; `fast_cost.SETUP_PROBE`). With
+  the probe in every log (`context_noise.py --setup-probe`, same 45 functions
+  and seeds):
+
+| Pair | Functions | Geomean ratio of medians | Range | Outside both seed ranges |
+|---|---|---|---|---|
+| repository alone / task | 27 | 1.03 | 0.62-1.35 | 20 |
+| full check / alone | 27 | 0.98 | 0.73-1.18 | 12 |
+| full check / task | 43 | 1.08 | 0.62-1.90 | 26 |
+
+- So after setup is separated, the same proof costs about the same on
+  average in the three contexts (within 8%), but individual functions move
+  by -38% to +90%, mostly beyond the (very small) seed spread. Setup is about
+  3% of a full check (NRKernel 14 of 475 units, Anvil 6 of 175, IronKV 1 of
+  21 per seed).
+- Revised claim M: costs measured on extracted tasks are unbiased on average
+  but per-function unreliable (up to about 2x either way), and single-function
+  costs that include module setup are dominated by it for light functions.
+- Caveats: 18 functions failed the alone measurement (8 NRKernel, 10
+  IronKV); full-check cost is matched by function name, so same-named
+  functions in different modules are summed.
+
+### 9.5 Resident verifier under load on Verus 0.2026.11.02
+
+Same 160 tasks and protocol as 9.1 (72/160 pass on this version; verdicts
+are compared between arms, not with the old version).
+
+| Concurrency | Throughput native / resident (req/s) | Median latency native / resident | CPU s native / resident | Peak RSS GB native / resident |
+|---|---|---|---|---|
+| 1 | 1.11-1.16 / 2.40-2.56 | 0.77-0.79 / 0.25-0.30 | 137-144 / 59-63 | 0.49 / 0.51 |
+| 4 | 4.06-4.58 / 9.11-10.05 | 0.76-0.88 / 0.26-0.28 | 139-154 / 59-66 | 1.39 / 1.64 |
+| 8 | 8.90-9.80 / 17.7-20.2 | 0.73-0.79 / 0.25-0.28 | 128-141 / 57-66 | 2.49 / 3.17 |
+| 16 | 18.5 / 30.0-30.1 | 0.73-0.74 / 0.28 | 131 / 66-67 | 4.87 / 5.85 |
+
+- 0 verdict mismatches, 0 missing results.
+- On the newer Verus the fixed per-call cost is larger, so the resident
+  verifier gives 2.1-2.3x throughput, about 0.36x median latency and 0.45x
+  CPU, and keeps 1.6x throughput at concurrency 16.
 
 ## 10. Files
 

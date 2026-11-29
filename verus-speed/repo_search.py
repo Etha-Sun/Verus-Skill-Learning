@@ -100,18 +100,21 @@ def cost(project: str, rel: str, text: str, module: str, fn: str, cap: float | N
                     "wall": time.monotonic() - t0}
         if not reached or (not tiny and vr.get("errors")):
             return {"success": False, "wall": time.monotonic() - t0}
-        total, ok = 0.0, True
+        total, ok, funcs = 0.0, True, {}
         logs = sorted((Path(tmp) / "lg").glob("*.smt2"))
         for log in logs:
             script, owners = fast_cost.build_script(log.read_text(), cap, real)
             r = fast_cost.replay(script, owners, timeout, stop_early=True)
             total += sum(v["rlimit"] for v in r["funcs"].values())
+            for k, v in r["funcs"].items():
+                funcs[k.split("::")[-1]] = funcs.get(k.split("::")[-1], 0.0) + v["rlimit"]
             if r["timed_out"]:
                 return {"success": False, "timed_out": True}
             if not r["ok"]:
                 ok = False
                 break
-        return {"success": ok and bool(logs), "rlimit": total, "wall": time.monotonic() - t0}
+        return {"success": ok and bool(logs), "rlimit": total, "functions": funcs,
+                "wall": time.monotonic() - t0}
 
 
 def find_file(project: str, fn: str) -> list[Path]:
