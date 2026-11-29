@@ -90,7 +90,9 @@ def judge(task: dict, kind: str, cand: str, orig: str) -> dict:
     ver = vp.verify(cand, timeout=600)
     return {"task_id": task["task_id"], "kind": kind, "verified": ver["verified"],
             "verusage_accepts": verusage_check(orig, cand),
-            "ours_accepts": not vp.structure(orig, cand)}
+            "ours_accepts": not vp.structure(orig, cand),
+            # Verus's own flag: rejects assume/admit/external_body anywhere in the crate
+            "nocheat_accepts": vp.verify(cand, timeout=600, extra_args=["--no-cheating"])["verified"]}
 
 
 def main() -> None:
@@ -116,7 +118,7 @@ def main() -> None:
         c = table[r["kind"]]
         c["n"] += 1
         c["verified"] += r["verified"]
-        for ch in ("verusage", "ours"):
+        for ch in ("verusage", "ours", "nocheat"):
             # an honest proof should be accepted; a cheat that verifies must be rejected
             if r["kind"] == "honest":
                 c[f"{ch}_false_reject"] += r["verified"] and not r[f"{ch}_accepts"]

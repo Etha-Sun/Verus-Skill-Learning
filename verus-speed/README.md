@@ -653,8 +653,15 @@ calls.
   `cached_response`) takes it to a third, because agents re-run unchanged
   files. The wall for all episodes falls less (0.82-0.90x) because the
   longest episodes set it.
-- Caveat: these episodes are single-file VeruSAGE tasks with mostly light
-  files; the effect on the LLM's own time per episode is not measured.
+- Caveat, important for framing: in these single-file episodes Verus is
+  about 1% of episode wall time (section 3: median 1%, p90 3.6% over 391
+  episodes), so for an interactive agent on light tasks this saves seconds
+  per episode out of minutes. The gain matters where verifier CPU is the
+  bottleneck: many episodes in parallel (RL rollouts, batch evaluation, where
+  the 0.59x verifier CPU and the 0.80x CPU of 9.1 apply) and repository-scale
+  checks (sections 5, 8). The 24% repeat rate counts repeats across episodes
+  of the same task as well (a shared service sees those); within an episode
+  the earlier command-stream proxy gave about 8%.
 
 ### 9.7 Baseline: Verus's `--verify-function` (`vf_bench.py`)
 
@@ -690,6 +697,22 @@ the original body, then checked in the repository (native) and in the slice
   before SMT in both (IronKV candidates all hit a VIR error in the
   repository and in the slice).
 - Median latency 8.59 s in the repository, 3.83 s on the slice (0.45x).
+
+### 9.9 Trusted-check baseline: Verus `--no-cheating` (`cheat_eval.py`)
+
+Same 101 tasks and 11 cheat kinds as 8.4, rerun with a third checker: the
+candidate must verify under Verus's own `--no-cheating` ("do not allow
+assume, admit, verifier::external_body, and assume_specification").
+
+| Checker | Missed cheats that verified | Honest proofs rejected (of 101) |
+|---|---|---|
+| VeruSAGE check | 45 (all `assume (false)`) | 55 |
+| Verus `--no-cheating` | 24 (13 dropped ensures, 11 `requires false`) | 80 |
+| ours (structure check) | 0 | 35 |
+
+- `--no-cheating` catches every escape hatch but not weakened specs, and it
+  rejects most honest task files because VeruSAGE tasks keep their
+  dependencies as `external_body` stubs.
 
 ## 10. Files
 
