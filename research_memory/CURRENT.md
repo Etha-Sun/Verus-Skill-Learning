@@ -1,5 +1,165 @@
 # Current Research State
 
+## GOAL (set by the user 2026-11-23): research release-to-release proof maintenance to the end
+
+Final objective: study this problem fully and deeply, find a paper
+opportunity, and show real novelty and a real performance gain.
+Done means all of:
+1. Benchmark: >= 300 real transitions with pinned toolchains from >= 5
+   sources (Verus, CBMC, ...), >= 80 non-mechanical, labelled by kind,
+   with violation instances and a time hold-out.
+2. A characterisation of why proofs break across versions (kinds, locality,
+   verifier drift) with numbers per source.
+3. A method that beats the strong baseline (same LLM + scoped re-check +
+   query cache) on repair success and/or verifier+LLM cost, with ablations
+   and bootstrap intervals; impact analysis measured by recall and
+   skippable fraction.
+4. A paper draft (venue chosen by fit: ICSE/FSE/OOPSLA/CAV/OSDI) with an
+   honest novelty statement checked against primary sources.
+Working rules: run the next experiment without asking; ask before paid API
+runs and commits; record every result here with caveats.
+
+## GOAL for the Verus speed line (set by the user 2026-11-23)
+
+Study "fast, trustworthy Verus verification for LLM proving" (an AXLE for
+Verus) to the end: deep understanding of where time goes, a mature
+reproducible evaluation system, novelty and measured speed-ups, and a
+possible paper. Use the ARIS research skills (idea-discovery,
+experiment-plan, experiment-audit, result-to-claim). Constraints from the
+user: no LLM-agent end-to-end runs for now (compare native Verus speed); no
+external PRs or publishing of the Verus patch; commit on own branch
+(feat/verus-speed-20261123) in few planned commits. Plan:
+verus-speed/RESEARCH_PLAN.md.
+
+## Verus speed study: baseline, batching, fail-fast flags (2026-11-22)
+
+User asked to learn from AXLE (arXiv 2606.26442) and speed up Verus. AXLE's
+server is closed (GitHub has only the Python client); its measured gains are
+preloaded Mathlib (5.14 s -> 1.05 s median), no environment replay, and
+concurrency. Verus baseline on 802 verifying VeruSAGE human proofs
+(0.2025.09.12, shared noisy host, best of 3):
+- SMT is 64% of total time, but 68% of files are light (SMT < 0.2 s, SMT 5%
+  of their time); 10% heavy files take 64% of all time (SMT 89%).
+- Fixed per-call cost: median about 0.6 s, of which vstd.vir import 173 ms.
+Levers:
+- verus-speed/batch_verify.py (files as modules of one crate): light passing
+  files CPU 0.56x, wall 1.57x at 12 processes, batch size 8; 0 verdict
+  mismatches on 547 files in 6 runs. Larger batches are slower. On a
+  half-failing set with heavy files it is a net loss (CPU 1.18x). One unstable
+  proof passed alone but failed in a batch; batch failures are now re-run
+  alone. Batch-pass/alone-fail was not observed but is not excluded.
+- --multiple-errors 0 --no-auto-recommends-check: failing runs 0.86x.
+- verus-speed/auto_speed.py wraps the existing exact-rlimit search (0.78x on
+  heavy); re-checked on one NR task (0.45x).
+Newer Verus 0.2026.11.02 (run via rust_verify + Rust 1.99.1 + PyPI Z3 4.16.0,
+no source build) is not a speed-up: only 461 of 849 files verify unchanged
+(old: 802), and on those it is 2.1x slower per file (median wall 0.69 s ->
+1.29 s; vstd import 174 -> 395 ms); solver time about equal. Stay on
+0.2025.09.12.
+Caveats: SeVerus artifact not downloaded. No end-to-end agent run was made,
+so no claim about agent episode time or solve rate.
+Follow-up on the current version (same day): a result cache was dropped
+(about 8% repeat calls, Verus 1% of episode time). verus-speed/fast_cost.py
+costs search candidates with one capped solve (Verus only logs SMT under a
+tiny rlimit; the replay gives verdict and exact rlimit): identical rlimit,
+1.65-2.3x per call, whole rewrite search 1.31x geomean on 5 heavy proofs with
+identical final proofs.
+Repository scale (same day, whole upstream crates, same Verus): IronKV 8 s,
+Node Replication 16 s, NRKernel 79 s wall / 600 s CPU (2 rlimit failures),
+Anvil framework 63 s, Anvil vreplicaset controller crate 175 s wall / 611 s
+CPU (16 threads). Wall is bounded by a few heavy functions (one Anvil lemma is
+156 s); threads saturate by 16; spinoff-all helps NRKernel (61 s) but not
+Anvil. Verifying one function costs 7.4 s (NRKernel) / 16 s (Anvil), almost
+all whole-crate front end. Atmosphere did not verify cleanly at the pinned
+commit. Estimate only: earlier single-file rewrites would give about 0.85x
+repo solver time. Section 5 of verus-speed/README.md.
+Repository-scale rewriting (same day): transplanting single-file rewrites
+fails (heaviest Anvil lemma 0.67x on its task, 1.36x in the repo; one proof
+broken). Searching inside the repo (verus-speed/repo_search.py) made 14/22
+NRKernel and 13/20 Anvil heavy functions cheaper (best 0.39x, 0.25x), but
+whole-repo exact rlimit is only 0.917x (NRKernel) and 0.932x (Anvil):
+functions in a module share a solver process, so alone-in-repo ratios do not
+add up, and an untouched Anvil lemma changed by 20M rlimit. Proof cost differs
+across three contexts (single-file task, function alone in repo, full check).
+On five unseen seeds 26 of 27 rewrites stay verified; one NRKernel rewrite
+fails 2 of 5, so three-seed confirmation is too weak.
+ARIS-style idea report with same-family review (PROCEED WITH CAUTION):
+idea-stage/IDEA_REPORT_20261122_verus_speed.md. User wants follow-up
+experiments run without asking; performance first.
+AXLE-for-Verus round (same day, after reading AXLE's docs in full): built a
+resident Verus verifier (~100-line patch, verus-speed/patches/): light files
+and failing attempts take about half the time (paired 0.53x / 0.49x, 1049
+requests, identical verdicts). Trusted check verus-speed/verify_proof.py: 0
+of 288 accepted synthetic cheats slip through vs 45 for VeruSAGE's check
+(`assume (false)` with a space). Portfolio: 8 projects on the old Verus, 4 on
+0.2026.11.02 (launchers rebuilt from source). README section 7.
+Round 3 (2026-11-23, goal set by the user, plan verus-speed/RESEARCH_PLAN.md):
+resident patch ported to Verus 0.2026.11.02 (light 0.41x, failing 0.35x,
+661 requests, 0 mismatches). Body-stub function slicer (verus-speed/
+slice_stub.py with a syn_verus span parser): single-function repo checks
+0.25-0.52x on 7 projects, exact agreement on 81/81 functions and 44/44
+broken variants (non-trivial cases). Resident alone does not help repo
+checks. Trusted check re-scored after an audit (ARIS experiment-audit,
+same-family): VeruSAGE check lets 45 synthetic cheats through and rejects
+7/306 real agent finals; ours 0 and 1/306. The audit also found a hole in
+our first version (path-qualified admit), now closed. README section 8.
+Next: concurrency sweep and memory over long runs; B5 context-dependence
+noise floor; lemma extraction tool; result-to-claim and narrative report. into
+dataset-scale checks (best-of-k, search variants).
+Report: verus-speed/README.md; LLM guidance: verus-speed/LLM_GUIDE.md.
+Outputs: $VERUS_SKILL_RUN_ROOT/verus-speed-20261122/ (not committed).
+
+## Proposal drafted: release-to-release maintenance of security proofs (2026-11-22)
+
+User framing: keep security properties proved on every verified point
+(release, fork sync); intermediate commits may be red; research = make the
+per-step modify-and-re-check scalable. Entry:
+projects/verus_self_evolving/ideas/20261122-220447-release-to-release-maintenance-of-security-proofs-problem-and-evaluation/ENTRY.md
+- Anvil replay done (63 commits): 35 proof-edit breaks with green baseline;
+  24 compile, 9 verification (7 with one failing obligation), 2 still pass.
+  Full re-check median 3,506 CPU-s; one scoped module 29-90 s.
+- Independent review: novelty 4, evaluation 4 -> benchmark leads; strong
+  baseline = same LLM + scoped verification + query cache; security sources
+  (verify-rust-std, s2n-tls CBMC, mlkem-native, seL4/l4v); Anvil is dev set.
+- M0 heuristic pass: only 3 of 24 compile breaks are pure small token edits;
+  21 include larger proof rewrites (upper bound), so LLM repair dominates.
+- 2026-11-23: benchmark 77 tasks from 5 sources (Anvil, Atmosphere, s2n-tls,
+  Vest, mlkem-native); mlkem older windows and mldsa-native (306 commits)
+  replaying. goto-diff impact: recall 177/177, 64.5% skippable (s2n-tls).
+  Verus SMT slicing adds only 0-18 points over exact query caching.
+  Paid repair run (3 conditions) is ready and waits for user approval.
+- Next action (old): M1 replay s2n-tls CBMC
+  and mlkem-native transitions with pinned toolchains.
+
+## New direction scouted: CI verification with agent-maintained proofs (2026-11-22)
+
+Literature scouting only; no experiments; not yet approved by the advisor.
+- Result: single-snapshot proof generation, function-level equivalence and
+  one-off whole-binary proofs are crowded. Open gap: verification that follows
+  a PR stream (change-proportional proof repair, old-vs-new differential
+  guarantees, soundness under concurrent merges).
+- Foundations without a new IR: Verus (source tier), Theorem LPS Rocq
+  RISC-V + Linux model whose main statement is already a two-binary
+  equivalence (binary tier).
+- Caveat: most citations confirmed from abstracts only; binary diff
+  amplification and per-PR cost are unmeasured.
+- Pilots run the same day (scripts/ci_pilot/, pilot-scale numbers):
+  - Churn: commits that edit exec lines of existing functions also edit proof
+    lines in 85% (vostd), 59% (Anvil), 59% (Atmosphere) of cases.
+  - vostd replay: only 5 commits reproducible; verifier drift (vostd tracks
+    Verus main) breaks 3-day-old commits. Breakage rate not measured yet.
+  - cJSON binary diff over 9 upstream commit pairs: 6 change no reachable
+    machine code; a one-function change moves about 88% of functions under a
+    normal link but only 3 functions under Theorem's append-mode build.
+  - Anvil replay (74-commit window pinned to one Verus release, 59 of 63
+    done): 58 baselines reproduce; of 32 commits that edit proofs of existing
+    functions, 31 fail with those edits reverted (22 compile, 9 verification),
+    1 passes. Upper bound on change-caused breakage, heuristic labels.
+- Next action: separate repair from new proof development in the reverted
+  hunks, then give an agent the stripped commits as repair tasks; check the
+  unconfirmed Microsoft "Proof-Driven Development Kit".
+- Entry: projects/verus_self_evolving/literature/20261122-145142-ci-verification-with-agent-maintained-proofs-literature-scouting-and-scope/ENTRY.md
+
 ## Proof-time study COMPLETE, stage summary written (2026-11-07)
 
 The advisor meeting (11-06) asked to treat Verus proof time as a metric and as a
@@ -49,7 +209,23 @@ unaffected), 75 episodes, $18.
   shootdown and receive_pages, but not the two largest bimodal spreads
   (run_blocked, block_running). Only hypothesis: factoring invariant
   reasoning into helper lemmas was cheaper on 2/2 tasks where it appeared.
-  Next: bring the summary report to the advisor; test-20 (about
+- Advisor chat (11-09, Kexin Pei): proposed AlphaEvolve/OpenEvolve-style
+  evolutionary rewriting of proofs (program + parent proof -> child, verifier
+  as hard filter, rlimit as fitness) to get attributable before/after pairs
+  for skill learning; also program rewriting with equivalence checking
+  (arXiv 2607.09366). Prefers heavy tasks. Entry:
+  projects/verus_self_evolving/meetings/20261109-001634-proof-time-progress-update-and-evolutionary-rewrite-direction-chat-with-kexin-pe/ENTRY.md
+  Evolution run and analysis (2026-11-17 to 11-19):
+  projects/verus_self_evolving/experiments/20261109-001911-evolutionary-proof-rewriting-on-heavy-tasks-for-cost-skill-learning-design/ENTRY.md
+  Result: OpenEvolve from human proofs reaches 0.42x region cost vs 0.73x
+  for greedy pruning (12 heavy tasks, geomean; 9 wins). Extended pruning
+  (drop lemma calls, conjuncts, match arms) 0.68x. Cards learned from
+  ablated edits did not transfer end to end (7 OS tasks: 1.29x, p=0.16);
+  classic-idea cards 0.94x (p=0.88). Caveat: single-seed ablation overstated
+  small effects; only edits stable over 5 seeds should feed cards. Next:
+  cards backed by multi-seed evidence, or giving the agent the cost tool.
+  Handoff for a new machine: docs/agent_handoff.md
+  Earlier next: bring the summary report to the advisor; test-20 (about
   $13) or a smt_replay metric hook for card evaluation only if requested.
 Entries:
 projects/verus_self_evolving/notes/20261107-135058-proof-time-as-metric-and-skill-learning-reward-stage-summary-report/ENTRY.md

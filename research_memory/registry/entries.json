@@ -1,5 +1,37 @@
 [
   {
+    "created_at": "2026-11-22T22:04:47",
+    "project": "verus_self_evolving",
+    "kind": "ideas",
+    "title": "Release-to-release maintenance of security proofs: problem and evaluation",
+    "status": "draft",
+    "path": "projects/verus_self_evolving/ideas/20261122-220447-release-to-release-maintenance-of-security-proofs-problem-and-evaluation/ENTRY.md"
+  },
+  {
+    "created_at": "2026-11-22T14:51:42",
+    "project": "verus_self_evolving",
+    "kind": "literature",
+    "title": "CI verification with agent-maintained proofs: literature scouting and scope",
+    "status": "draft",
+    "path": "projects/verus_self_evolving/literature/20261122-145142-ci-verification-with-agent-maintained-proofs-literature-scouting-and-scope/ENTRY.md"
+  },
+  {
+    "created_at": "2026-11-09T00:19:11",
+    "project": "verus_self_evolving",
+    "kind": "experiments",
+    "title": "Evolutionary proof rewriting on heavy tasks for cost-skill learning: design",
+    "status": "draft",
+    "path": "projects/verus_self_evolving/experiments/20261109-001911-evolutionary-proof-rewriting-on-heavy-tasks-for-cost-skill-learning-design/ENTRY.md"
+  },
+  {
+    "created_at": "2026-11-09T00:16:34",
+    "project": "verus_self_evolving",
+    "kind": "meetings",
+    "title": "Proof-time progress update and evolutionary rewrite direction (chat with Kexin Pei)",
+    "status": "draft",
+    "path": "projects/verus_self_evolving/meetings/20261109-001634-proof-time-progress-update-and-evolutionary-rewrite-direction-chat-with-kexin-pe/ENTRY.md"
+  },
+  {
     "created_at": "2026-11-07T13:50:58",
     "project": "verus_self_evolving",
     "kind": "notes",
