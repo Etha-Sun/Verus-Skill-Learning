@@ -188,6 +188,8 @@ def main() -> None:
     ap.add_argument("--skill-rules", type=Path, required=True)
     ap.add_argument("--skill-procedure", type=Path, required=True)
     ap.add_argument("--skill-paircards", type=Path, help="cards learned from same-task cost pairs")
+    ap.add_argument("--skill-extra", nargs="*", default=[], metavar="NAME=PATH",
+                    help="extra conditions: base skill + the section in PATH")
     ap.add_argument("--repeats", type=int, default=4)
     ap.add_argument("--budget", type=int, default=600)
     ap.add_argument("--codex", default=shutil.which("codex") or "codex")
@@ -207,6 +209,9 @@ def main() -> None:
                     "you will be shown the exact", "run ./tools/proof_cost.sh to see the exact")}
     if a.skill_paircards:
         a.skills["paircards"] = base + "\n\n" + a.skill_paircards.read_text()
+    for spec in a.skill_extra:
+        name, path = spec.split("=", 1)
+        a.skills[name] = base + "\n\n" + Path(path).read_text()
     tasks = [json.loads(l) for l in a.tasks.read_text().splitlines()]
     if a.only_task:
         tasks = [t for t in tasks if t["task_id"] == a.only_task]
