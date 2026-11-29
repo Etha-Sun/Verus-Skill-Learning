@@ -14,8 +14,8 @@ the resident patch to 0.2026.11.02.
 
 | Claim | Kind | Status |
 |---|---|---|
-| C1. In LLM proving loops most verifier time is fixed per-call cost and whole-crate front end, not SMT. A resident verifier removes the fixed cost without changing verdicts; a body-stub slice is a fast filter whose verdict matched the full in-repository check in every tested case, with the final verdict still from a full check. | primary | single files: 0.53x / 0.49x (old Verus, 1048 compared, 0 mismatches) and 0.41x / 0.35x (newer, 661, 0); repository single-function: slice fast path 0.25-0.52x on 7 projects, 81/81 and 44/44 non-trivial agreement |
-| C2. Acceptance checks used by Verus proof benchmarks have holes and false rejections; a cheap structural check removes the ones we know of at negligible cost. | supporting | VeruSAGE's check: 45 synthetic cheats through, 55/101 honest and 7/306 real finals rejected; ours: 0, 35/101, 1/306 (README 8.4); the audit found a hole in our own first version (path-qualified `builtin::admit()`), now closed; the cheat set is synthetic and finite, so "closes all holes" is not claimed |
+| C1 (revised 11-29 after review). For the light and failing calls that dominate LLM loops, fixed per-call cost dominates (in aggregate over all 802 files SMT is 64% of time, from heavy files). A resident verifier cuts it 2-3x with identical verdicts; a body-stub slice is a filter that matched the full in-repository check on all 125 non-trivial cases on 7 projects, with the final verdict still from a full check. | primary | single files 0.53x / 0.49x (old, not interleaved) and 0.41x / 0.35x (newer, interleaved), total wall 0.83x / 0.55x; sweep 0 mismatches in 5120 requests (README 9.1, 9.5); slicer 81/81 + 44/44 but keep rule was fixed on the same NRKernel set and broken variants are only `assert(false)` |
+| C2 (revised 11-29). VeruSAGE's acceptance check has a trivially exploitable bypass (`assume (false)`, 45/45 such cheats accepted); a token-level structural check closes it, rejects all 11 synthetic cheat kinds, and wrongly rejects fewer honest files (35 vs 55 of 101; 1 vs 7 of 306 real finals). | supporting | cheat set is ours; no real cheats found in recorded finals; 35% honest still rejected; SeVerus anticheat and `--no-cheating` baselines missing |
 | M (revised 11-29). Per-function proof cost moves between contexts (task, alone in repository, full check) by up to about 2x either way although the average shift is under 8%; single-function costs that include module solver setup are dominated by it for light functions. | supporting measurement | 3 projects, 45 functions, 5 seeds, setup separated (README 9.4) |
 
 ## Storyline
@@ -81,6 +81,12 @@ long-run memory (README 9.1-9.2), B3 slicer (8.3), B4 with real trajectory
 finals (8.4), B5 noise floor on 3 projects (9.4), hoisting tool (9.3,
 negative for speed).
 Next:
+Same-family result-to-claim review (11-29): C1 partial, C2 partial, M partial;
+realistic venue a workshop paper (system + measurements); biggest gap: no
+end-to-end episode effect -> trace replay done (README 9.6: per-episode
+verifier time 0.50x resident, 0.34x with cache, 0 mismatches over 17658
+calls); --verify-function baseline done (9.7). Next: held-out slicer set with
+agent-derived broken edits.
 Done since: full-check attribution checked (9.4: setup accounting), B2 on
 0.2026.11.02 (9.5).
 1. ARIS `result-to-claim` on C1, C2, M; narrative report for a paper decision.

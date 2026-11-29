@@ -541,7 +541,7 @@ One worker, no restart, the 160 tasks in a loop.
 
 | Run | RSS at 300 | at 500 | at 700-800 | at 2000 | Latency per 160-request pass |
 |---|---|---|---|---|---|
-| default glibc malloc, 2000 requests | 320 MB | 1.2 GB | 7.4 GB (800) | 21.8 GB | 140-152 s, flat |
+| default glibc malloc, 2000 requests | 320 MB | 1.2 GB | 7.4 GB (800) | 21.8 GB | 140-152 s except one pass of 194 s |
 | same, 700 requests | 323 MB | 330 MB | 3.5 GB (700) | | |
 | `MALLOC_ARENA_MAX=2`, 800 requests | 423 MB | 431 MB | 430 MB (800) | | 146-155 s, flat |
 
@@ -603,9 +603,10 @@ in three contexts. First pass, with module setup left in the cost:
 
 - So after setup is separated, the same proof costs about the same on
   average in the three contexts (within 8%), but individual functions move
-  by -38% to +90%, mostly beyond the (very small) seed spread. Setup is about
-  3% of a full check (NRKernel 14 of 475 units, Anvil 6 of 175, IronKV 1 of
-  21 per seed).
+  by -38% to +90%, mostly beyond the (very small) seed spread. Setup is 3-4%
+  of a full check (NRKernel 3.0%, Anvil 3.6%, IronKV 4.4%). n = 27 functions
+  with all three contexts (43 for full/task); the cause of the per-function
+  moves is not identified yet (no SMT-query diff).
 - Revised claim M: costs measured on extracted tasks are unbiased on average
   but per-function unreliable (up to about 2x either way), and single-function
   costs that include module setup are dominated by it for light functions.
@@ -629,6 +630,48 @@ are compared between arms, not with the old version).
 - On the newer Verus the fixed per-call cost is larger, so the resident
   verifier gives 2.1-2.3x throughput, about 0.36x median latency and 0.45x
   CPU, and keeps 1.6x throughput at concurrency 16.
+
+### 9.6 Replay of recorded LLM episodes (`trace_replay.py`)
+
+The agent episodes of the proof-time study (`proof-time-study-20261106/
+restored/`, DeepSeek-driven Codex runs on VeruSAGE tasks) logged every Verus
+call with the candidate's sha256 and kept the files. Rebuilt stream: 370
+episodes, 2943 calls (requests whose snapshot file was lost are skipped),
+2237 distinct files; 706 calls (24%) repeat an earlier file. Each episode is
+replayed in order, 16 episodes at a time, two repeats per arm, no new LLM
+calls.
+
+| Arm | Sum of verifier time | Median call | p90 call | Median verifier time per episode | Wall for all 370 episodes |
+|---|---|---|---|---|---|
+| native (as recorded) | 2369-2371 s | 0.39 s | 1.76-1.77 s | 1.75-1.76 s | 270-274 s |
+| resident | 1786-1803 s (0.76x) | 0.19 s | 1.46 s | 0.87-0.89 s (0.50x) | 243-245 s |
+| resident + exact response cache | 1377-1407 s (0.59x) | 0.14 s | 1.34-1.39 s | 0.59-0.60 s (0.34x) | 224-231 s |
+
+- Verdicts: 6 runs x 2943 calls, 0 mismatches, 0 missing; 892 calls pass.
+- On the calls agents actually make, the resident verifier halves the
+  verifier time of a typical episode, and the response cache (AXLE's
+  `cached_response`) takes it to a third, because agents re-run unchanged
+  files. The wall for all episodes falls less (0.82-0.90x) because the
+  longest episodes set it.
+- Caveat: these episodes are single-file VeruSAGE tasks with mostly light
+  files; the effect on the LLM's own time per episode is not measured.
+
+### 9.7 Baseline: Verus's `--verify-function` (`vf_bench.py`)
+
+Same 160 tasks, the four arms per task in random order, concurrency 8.
+
+| Arm | Median | Sum | Tasks passing |
+|---|---|---|---|
+| native, whole file | 0.45 s | 171 s | 119 |
+| native, `--verify-function` | 0.42 s | 150 s (0.88x) | 106 |
+| resident, whole file | 0.26 s | 144 s (0.84x) | 119 |
+| resident, `--verify-function` | 0.21 s | 118 s (0.69x) | 106 |
+
+- Scoping only cuts SMT work, so it helps less than the resident verifier on
+  these files; the two combine. 0 verdict mismatches between native and
+  resident in either mode. 13 tasks change pass/fail under scoping because
+  other functions in the file fail or are skipped, so scoping is a filter
+  for the edited function, not a final check.
 
 ## 10. Files
 
@@ -659,3 +702,5 @@ are compared between arms, not with the old version).
 - `concurrency_sweep.py`: resident verifier under concurrency, and long-run memory.
 - `assert_lemma.py`, `assert_lemma_eval.py`, `fnspans/src/bin/assertby.rs`: hoist `assert ... by` blocks into lemmas, and its cost evaluation.
 - `context_noise.py`: proof cost in three contexts on several seeds.
+- `trace_replay.py`: replay recorded episodes' verifier calls in native, resident and cached arms.
+- `vf_bench.py`: `--verify-function` baseline against the resident verifier.
