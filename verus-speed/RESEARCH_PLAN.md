@@ -76,14 +76,15 @@ that closes holes in existing benchmark checkers.
 
 ## Run order
 
-1. B2 on the newer Verus (patch ported and built), repository
-   single-function arms on all 8 projects (running).
-2. B3: build the slicer, measure.
-3. B2 concurrency sweep and long-run memory.
-4. B4 expansion with real trajectory cheats.
-5. B5 noise floor and fourth project.
-6. ARIS `experiment-audit` and `result-to-claim` on C1, C2, M; then a
-   narrative report for a paper decision.
+Done: B1 (both versions), B2 on both versions incl. concurrency sweep and
+long-run memory (README 9.1-9.2), B3 slicer (8.3), B4 with real trajectory
+finals (8.4), B5 noise floor on 3 projects (9.4), hoisting tool (9.3,
+negative for speed).
+Next:
+1. Check the full-check attribution behind 9.4 (per-query costs of one module
+   alone vs in the full run) before using M in a paper.
+2. Same B2 sweep on Verus 0.2026.11.02.
+3. ARIS `result-to-claim` on C1, C2, M; narrative report for a paper decision.
 
 ## Paper options (decide after step 6)
 

@@ -114,7 +114,11 @@ class Pool:
 
     def __init__(self, command: list[str], size: int = 8, env: dict | None = None, cache: bool = False,
                  max_requests_per_worker: int = 500):
-        self.command, self.env = command, verus_env(env)
+        # glibc gives each thread its own malloc arena; in a process that lives for
+        # hundreds of requests the arenas fragment and RSS grows by 14-24 MB per
+        # request after ~500 requests (21.8 GB after 2000). Two arenas keep it at
+        # ~430 MB with no latency change (README section 9).
+        self.command, self.env = command, verus_env({"MALLOC_ARENA_MAX": "2", **(env or {})})
         self.free: queue.Queue[Worker] = queue.Queue()
         for _ in range(size):
             self.free.put(Worker(command, self.env))

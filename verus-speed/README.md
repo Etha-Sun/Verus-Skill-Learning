@@ -508,7 +508,96 @@ statements were matched only without a path prefix, so `builtin::admit();`
 would have passed; patterns now match path-qualified calls, `assume_`, and
 attributes in any position.
 
-## 9. Files
+## 9. Round 4 (2026-11-29, new VM): load, memory, hoisting, context noise
+
+Host: GCP VM, Debian 13, 64 cores; most of the time another job used about
+32 of them. Outputs under `$VERUS_SKILL_RUN_ROOT/verus-speed-20261122/`
+(`b2-20261129/`, `lemma-20261129/`, `b5-20261129/`). Verus 0.2025.09.12.
+The binaries built on the old host ran unchanged; per request they are about
+2x faster than on the old host.
+
+### 9.1 Resident verifier under load (`concurrency_sweep.py sweep`)
+
+160 tasks (128 human proofs with old cold wall < 20 s, 32 unproved attempts),
+each concurrency level run twice per arm, arms in alternating order.
+
+| Concurrency | Throughput native / resident (req/s) | Median latency native / resident | CPU s native / resident | Peak RSS GB native / resident |
+|---|---|---|---|---|
+| 1 | 0.85-0.88 / 1.06 | 0.49 / 0.29 | 182-188 / 148 | 0.49 / 0.54 |
+| 4 | 2.99-3.06 / 3.48-3.53 | 0.48 / 0.28 | 180 / 145-148 | 1.47 / 1.60 |
+| 8 | 4.77-5.03 / 5.65-5.87 | 0.48 / 0.27 | 181-184 / 147 | 2.45 / 2.81 |
+| 16 | 7.45-7.53 / 8.01-8.03 | 0.49 / 0.28 | 185-187 / 148-149 | 4.36 / 5.25 |
+
+- 16 runs x 160 requests, 0 verdict mismatches, 0 missing results.
+- Resident cuts median latency to 0.57x at every level and CPU to 0.80x. The
+  throughput gain shrinks from 1.25x at 1 to 1.07x at 16, because at high
+  concurrency the run is set by a few long tasks (p90 about 2.1-2.4 s in both
+  arms).
+- Each resident worker holds about 0.33 GB against 0.27 GB per cold process.
+
+### 9.2 Memory over long runs (`concurrency_sweep.py memory`)
+
+One worker, no restart, the 160 tasks in a loop.
+
+| Run | RSS at 300 | at 500 | at 700-800 | at 2000 | Latency per 160-request pass |
+|---|---|---|---|---|---|
+| default glibc malloc, 2000 requests | 320 MB | 1.2 GB | 7.4 GB (800) | 21.8 GB | 140-152 s, flat |
+| same, 700 requests | 323 MB | 330 MB | 3.5 GB (700) | | |
+| `MALLOC_ARENA_MAX=2`, 800 requests | 423 MB | 431 MB | 430 MB (800) | | 146-155 s, flat |
+
+- All the growth is in `rust_verify` itself (per-process RSS), it starts
+  after a variable 480-600 requests and then adds 14-24 MB per request. With
+  two malloc arenas it stays flat, so it is allocator fragmentation across
+  the per-thread arenas, not a leak in Verus state. Verdicts identical in
+  every pass (119/160), no crash.
+- `verus_serve.Pool` now sets `MALLOC_ARENA_MAX=2` for resident workers, and
+  still recycles a worker after 500 requests.
+
+### 9.3 Hoisting `assert ... by` into lemmas (`assert_lemma.py`, `fnspans/src/bin/assertby.rs`)
+
+Verus checks an `assert P by { B }` block inside the enclosing function's
+query, with every fact of the function in context (`ExprX::AssertBy` becomes
+a dead-end block, `vir/src/ast_to_sst.rs`). The tool moves B into a proof
+lemma (AXLE `have2lemma` analogue) whose requires are the function's requires
+plus the facts on the path to the block (earlier asserts, branch conditions,
+match arms) and whose body replays earlier proof-mode calls; the block
+becomes a call. Exact cost by log replay, 3 seeds (`assert_lemma_eval.py`).
+
+- 849 human proofs, 378 with blocks, 1117 blocks; 215 hoistable. Not
+  hoistable: uses a `let` local (355), `&mut`/tracked `self` (226), `old()`
+  (129), untyped forall binder (114), attributes (61), trait impl (16).
+- 176 of 207 hoisted lemmas verify; without the path facts only 106 do.
+- Cost does not fall: function + lemma 1.038x (geomean), whole file 1.063x
+  over 66 tasks (quartiles 0.968 / 1.027 / 1.076; 20 cheaper, 34 dearer, best
+  0.84x). Only one hoisted task is heavy (1.18x): heavy proofs use locals.
+  All combined hoists verified on all seeds; the structure check flags none.
+- Conclusion: a working proof-refactoring tool, not a speed lever.
+
+### 9.4 Context dependence with a noise floor (`context_noise.py`)
+
+45 functions (15 each from NRKernel, Anvil controller, IronKV) whose body is
+identical in the VeruSAGE task and the repository; exact rlimit on seeds 0-4
+in three contexts.
+
+| Pair | Functions | Geomean ratio of medians | Range | Outside both seed ranges |
+|---|---|---|---|---|
+| repository alone / task | 27 | 1.22 | 0.995-2.11 | 23 |
+| full check / alone | 27 | 0.38 | 0.07-1.00 | 19 |
+| full check / task | 44 | 0.60 | 0.12-3.54 | 33 |
+
+- Seed noise is small: median coefficient of variation 0.1% (task), 0.0%
+  (alone), 0.5% (full); NRKernel 2.8% / 0.5% / 3.9%.
+- So context changes cost far beyond seed noise: the same body costs about
+  1.2x more checked alone in its repository than in the extracted task, and
+  in the full check it is attributed much less. Likely cause (not yet
+  checked): functions of a module share one solver process, so per-query
+  attribution moves shared setup cost to whichever query pays it first.
+- Caveats: 18 functions failed the alone measurement (selector ambiguity or
+  failure; 8 NRKernel, 10 IronKV); the full-check cost is matched by function
+  name, so same-named functions in different modules are summed; the largest
+  full/alone gaps are on light functions (0.1-0.3 rlimit units).
+
+## 10. Files
 
 - `baseline.py`: per-phase timing of named flag configurations.
 - `analyze_baseline.py`: tables in section 2 and config ratios.
@@ -534,3 +623,6 @@ attributes in any position.
 - `trajectory_check_eval.py`: acceptance checkers on recorded agent finals.
 - `RESEARCH_PLAN.md`: goal, claims, experiment blocks, paper options.
 - `LLM_GUIDE.md`: guidance for an LLM writing proofs, tagged by evidence.
+- `concurrency_sweep.py`: resident verifier under concurrency, and long-run memory.
+- `assert_lemma.py`, `assert_lemma_eval.py`, `fnspans/src/bin/assertby.rs`: hoist `assert ... by` blocks into lemmas, and its cost evaluation.
+- `context_noise.py`: proof cost in three contexts on several seeds.
