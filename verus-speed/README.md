@@ -673,6 +673,24 @@ Same 160 tasks, the four arms per task in random order, concurrency 8.
   other functions in the file fail or are skipped, so scoping is a filter
   for the edited function, not a final check.
 
+### 9.8 Held-out slicer check on real agent edits (`slice_heldout.py`)
+
+Answering the review point that the slicer's keep rule was fixed on its own
+test set and that broken variants were only `assert(false)`: the final
+candidates of the proof-time episodes (passing and failing agent proofs) for
+Anvil, NRKernel and IronKV tasks were put into the repository in place of
+the original body, then checked in the repository (native) and in the slice
+(resident, `--no-lifetime`).
+
+- 129 candidates, 128 measured (1 ambiguous file), 16 functions, none of them
+  in the slice_bench sample.
+- Non-trivial cases (the repository check reached SMT): 90, all 90 agree
+  exactly on (verified, errors, encountered-error); 70 of them are failing
+  agent proofs. NRKernel 17/17, Anvil 73/73. The 38 trivial cases fail
+  before SMT in both (IronKV candidates all hit a VIR error in the
+  repository and in the slice).
+- Median latency 8.59 s in the repository, 3.83 s on the slice (0.45x).
+
 ## 10. Files
 
 - `baseline.py`: per-phase timing of named flag configurations.
@@ -704,3 +722,4 @@ Same 160 tasks, the four arms per task in random order, concurrency 8.
 - `context_noise.py`: proof cost in three contexts on several seeds.
 - `trace_replay.py`: replay recorded episodes' verifier calls in native, resident and cached arms.
 - `vf_bench.py`: `--verify-function` baseline against the resident verifier.
+- `slice_heldout.py`: slicer agreement on real agent candidates placed in the repository.

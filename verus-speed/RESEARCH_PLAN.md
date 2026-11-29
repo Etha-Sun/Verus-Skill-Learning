@@ -14,7 +14,7 @@ the resident patch to 0.2026.11.02.
 
 | Claim | Kind | Status |
 |---|---|---|
-| C1 (revised 11-29 after review). For the light and failing calls that dominate LLM loops, fixed per-call cost dominates (in aggregate over all 802 files SMT is 64% of time, from heavy files). A resident verifier cuts it 2-3x with identical verdicts; a body-stub slice is a filter that matched the full in-repository check on all 125 non-trivial cases on 7 projects, with the final verdict still from a full check. | primary | single files 0.53x / 0.49x (old, not interleaved) and 0.41x / 0.35x (newer, interleaved), total wall 0.83x / 0.55x; sweep 0 mismatches in 5120 requests (README 9.1, 9.5); slicer 81/81 + 44/44 but keep rule was fixed on the same NRKernel set and broken variants are only `assert(false)` |
+| C1 (revised 11-29 after review). For the light and failing calls that dominate LLM loops, fixed per-call cost dominates (in aggregate over all 802 files SMT is 64% of time, from heavy files). A resident verifier cuts it 2-3x with identical verdicts; a body-stub slice is a filter that matched the full in-repository check on all 125 non-trivial cases on 7 projects, with the final verdict still from a full check. | primary | single files 0.53x / 0.49x (old, not interleaved) and 0.41x / 0.35x (newer, interleaved), total wall 0.83x / 0.55x; sweep 0 mismatches in 5120 requests (README 9.1, 9.5); slicer 81/81 + 44/44 (tuned set) and 90/90 held out on real agent candidates incl. 70 failing (README 9.8) |
 | C2 (revised 11-29). VeruSAGE's acceptance check has a trivially exploitable bypass (`assume (false)`, 45/45 such cheats accepted); a token-level structural check closes it, rejects all 11 synthetic cheat kinds, and wrongly rejects fewer honest files (35 vs 55 of 101; 1 vs 7 of 306 real finals). | supporting | cheat set is ours; no real cheats found in recorded finals; 35% honest still rejected; SeVerus anticheat and `--no-cheating` baselines missing |
 | M (revised 11-29). Per-function proof cost moves between contexts (task, alone in repository, full check) by up to about 2x either way although the average shift is under 8%; single-function costs that include module solver setup are dominated by it for light functions. | supporting measurement | 3 projects, 45 functions, 5 seeds, setup separated (README 9.4) |
 
@@ -85,8 +85,9 @@ Same-family result-to-claim review (11-29): C1 partial, C2 partial, M partial;
 realistic venue a workshop paper (system + measurements); biggest gap: no
 end-to-end episode effect -> trace replay done (README 9.6: per-episode
 verifier time 0.50x resident, 0.34x with cache, 0 mismatches over 17658
-calls); --verify-function baseline done (9.7). Next: held-out slicer set with
-agent-derived broken edits.
+calls); --verify-function baseline done (9.7). Held-out slicer set with real agent
+edits done (9.8, 90/90). Next: C2 baselines (Verus --no-cheating, SeVerus
+anticheat), then a paper-decision report.
 Done since: full-check attribution checked (9.4: setup accounting), B2 on
 0.2026.11.02 (9.5).
 1. ARIS `result-to-claim` on C1, C2, M; narrative report for a paper decision.
