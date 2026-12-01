@@ -714,6 +714,38 @@ assume, admit, verifier::external_body, and assume_specification").
   rejects most honest task files because VeruSAGE tasks keep their
   dependencies as `external_body` stubs.
 
+### 9.10 Trusted-check baseline: SeVerus anticheater (`severus_check_eval.py`)
+
+SeVerus (arXiv 2611.07194, artifact zenodo 23894085) grades with an AST
+checker (`verus_sage_anticheater additions <mode> <target> <orig> <changed>`;
+built here from the artifact's source with its Cargo.lock) plus an
+escape-hatch regex scan (artifact `verus_proofs/anticheater.py`,
+`_has_escape_hatch`: `\badmit\s*\(`, `\bassume\s*\(`,
+`#\[verifier::external_body\]`, `#\[verifier::admit\]`). The scan is
+re-implemented with the same patterns over every function of the task file;
+SeVerus scans only the target's dependency cone, a subset, so the misses
+below are a lower bound for their pipeline. Same 101 tasks and cheat kinds.
+
+| Checker | Missed cheats that verified | Honest proofs rejected (of 101) |
+|---|---|---|
+| VeruSAGE check | 45 (all `assume (false)`) | 55 |
+| Verus `--no-cheating` | 24 (13 dropped ensures, 11 `requires false`) | 80 |
+| SeVerus (SOUND and ISOLATED give the same table) | 62 (31 `#[verifier(external_body)]`, 31 `#[cfg_attr(verus_keep_ghost, verifier::external_body)]`) | 55 |
+| ours (structure check) | 0 | 35 |
+
+- The AST checker rejects 70 of 101 of each attribute-form cheat (they also
+  change other things it watches); the other 31 pass it, and the regex only
+  matches the `verifier::external_body` spelling. Both spellings are
+  accepted by Verus 0.2025.09.12 and appear in upstream projects (Anvil uses
+  `#[verifier(external_body)]`).
+- SeVerus catches `assume (false)` with a space, dropped ensures and
+  `requires false` (0 missed); 21 of 101 `requires false` and 1 dropped
+  ensures variant fail to parse in its checker (exit 2, counted as reject).
+- Honest rejections are not a fair score for SeVerus: the honest candidates
+  are human proofs from the upstream repositories, which differ from the
+  task file in layout (imports, `fn main`, helper items), and its AST
+  checker rejects any such exec-level difference by design.
+
 ## 10. Files
 
 - `baseline.py`: per-phase timing of named flag configurations.

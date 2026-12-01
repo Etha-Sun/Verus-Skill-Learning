@@ -31,7 +31,8 @@ check) carried to Verus, with measurements of where it does and does not pay.
    them failing proofs.
 3. Trusted check: VeruSAGE's checker accepts `assume (false)` (45/45);
    Verus `--no-cheating` misses 24 spec-weakening cheats and rejects 80/101
-   honest task files; ours misses none and rejects 35/101.
+   honest task files; the SeVerus anticheater misses 62 attribute-form
+   `external_body` cheats; ours misses none and rejects 35/101.
 4. Measurement lessons (negative or cautionary, worth a section):
    - fixed cost dominates only light/failing calls; SMT is 64% of total time
      over all files, so heavy proofs see little gain;
@@ -58,7 +59,7 @@ alone is too thin (n = 27-43 functions, cause not identified).
 | Gap | Status / next step |
 |---|---|
 | No effect on agent throughput or solve rate | Replay shows verifier time per episode; an RL-style parallel-rollout throughput estimate from the replay is cheap (no API); a real agent run needs the user's go-ahead |
-| Baselines | `--verify-function` (9.7) and batching (section 3) done; SeVerus anticheater pending user OK to run its binary |
+| Baselines | `--verify-function` (9.7) and batching (section 3) done; SeVerus anticheater done (9.10, built from source) |
 | Slicer generality | 7 projects plus a held-out set; more projects with agent candidates would help |
 | Same-family review only | an external or cross-model review before submission |
 | Artifact | patch is in the user's own repository; upstream submission is ruled out |

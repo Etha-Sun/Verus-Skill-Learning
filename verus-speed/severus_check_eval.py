@@ -5,8 +5,8 @@ SeVerus (arXiv 2611.07194, artifact zenodo 23894085) grades with its
 `verus_sage_anticheater` binary (`additions <mode> <target> <orig> <changed>`,
 a lynette-derived AST check) plus an escape-hatch regex scan
 (`assume\\s*(`, `admit\\s*(`, `#[verifier::external_body]`, `#[verifier::admit]`)
-over the functions in the target's dependency cone. Here the binary runs as
-is; the scan is re-implemented with SeVerus's patterns and its ISOLATED rule
+over the functions in the target's dependency cone. The binary is built from
+the artifact's source (its Cargo.lock); the scan is re-implemented with SeVerus's patterns and its ISOLATED rule
 (a hatch already present, unchanged, in the original is allowed) over every
 function of the task file, since the task file is the target's cone. So this
 is an approximation of their full pipeline, not their pipeline.
