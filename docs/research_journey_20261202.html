@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Verus 证明研究：从起点到现在（2026-07 → 2026-12）</title>
+<style>
+:root{--fg:#1d2330;--muted:#5b6475;--line:#d9dee7;--bg:#fff;--soft:#f5f7fa;--acc:#2f5bd3;--ok:#1f7a4d;--bad:#b3261e;--warn:#9a6200}
+@media (prefers-color-scheme:dark){:root{--fg:#e6e9ef;--muted:#a3abba;--line:#343b48;--bg:#14171c;--soft:#1c2027;--acc:#7ea2ff;--ok:#5cc58f;--bad:#ff8a80;--warn:#e0b050}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.7 -apple-system,"PingFang SC","Noto Sans CJK SC","Microsoft YaHei",sans-serif}
+main{max-width:1000px;margin:0 auto;padding:32px 24px 80px}
+nav.toc{position:sticky;top:0;background:var(--bg);border-bottom:1px solid var(--line);padding:8px 24px;font-size:14px;z-index:2;overflow-x:auto;white-space:nowrap}
+nav.toc a{color:var(--muted);text-decoration:none;margin-right:16px}
+nav.toc a:hover{color:var(--acc)}
+h1{font-size:30px;line-height:1.3;margin:8px 0 4px}
+h2{font-size:23px;margin:56px 0 12px;padding-top:12px;border-top:2px solid var(--line)}
+h3{font-size:18px;margin:28px 0 8px}
+.sub{color:var(--muted);margin:0 0 24px}
+p,li{max-width:72ch}
+table{border-collapse:collapse;width:100%;margin:12px 0 20px;font-size:14.5px}
+th,td{border:1px solid var(--line);padding:6px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft);font-weight:600}
+td.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+blockquote{margin:12px 0;padding:8px 16px;border-left:4px solid var(--acc);background:var(--soft);color:var(--fg);font-size:15px}
+blockquote .who{display:block;color:var(--muted);font-size:13px;margin-top:4px}
+.card{border:1px solid var(--line);border-radius:10px;padding:14px 18px;margin:14px 0;background:var(--soft)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin:16px 0}
+.stat{border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+.stat b{display:block;font-size:24px;font-variant-numeric:tabular-nums}
+.stat span{color:var(--muted);font-size:13.5px}
+.tag{display:inline-block;font-size:12px;padding:1px 8px;border-radius:999px;border:1px solid var(--line);color:var(--muted);margin-right:4px}
+.pos{color:var(--ok);font-weight:600}.neg{color:var(--bad);font-weight:600}.mid{color:var(--warn);font-weight:600}
+.timeline{position:relative;margin:20px 0 8px;padding-left:22px;border-left:3px solid var(--line)}
+.timeline .ev{position:relative;margin:0 0 16px}
+.timeline .ev::before{content:"";position:absolute;left:-30px;top:7px;width:13px;height:13px;border-radius:50%;background:var(--acc)}
+.timeline .ev .d{font-weight:600;color:var(--acc)}
+code{background:var(--soft);padding:1px 5px;border-radius:4px;font-size:90%}
+.small{font-size:13.5px;color:var(--muted)}
+details{margin:8px 0}summary{cursor:pointer;color:var(--acc)}
+</style>
+</head>
+<body>
+<nav class="toc">
+<a href="#tldr">总览</a><a href="#timeline">时间线</a><a href="#origin">起点与目标</a><a href="#p1">一 · skill learning</a><a href="#p2">二 · 证明时间</a><a href="#p3">三 · Verus 加速</a><a href="#p4">四 · 证明维护</a><a href="#p5">五 · CI/CD 综述</a><a href="#now">现状与计划</a><a href="#gloss">名词</a>
+</nav>
+<main>
+
+<h1>Verus 证明研究：从起点到现在</h1>
+<p class="sub">2026-07 → 2026-12-02 · 依据仓库里的研究记录（<code>research_memory/CURRENT.md</code>、实验条目、<code>verus-speed/</code>、CI-CD-Verification 的进展与综述报告）整理。数字都取自原始记录，括号里写了它的限制。</p>
+
+<section id="tldr">
+<h2>一页总览</h2>
+<div class="card">
+<p><b>一句话：</b>项目从“让 LLM agent 学会写 Verus 证明的可迁移技能（skill）”出发，在 11 月把“证明时间”当作新的信号来研究，随后分成两条有论文目标的长线：<b>Verus 验证加速</b>（像 AXLE 对 Lean 那样，让 LLM 写证明时的验证又快又可信）和 <b>版本间证明维护</b>（软件每次发布或合并后，如何低成本地修好并重新验证已有证明）。</p>
+</div>
+<div class="grid">
+<div class="stat"><b>0.34×</b><span>回放 370 个真实 agent 证明过程，每个过程的验证时间（常驻验证器 + 精确缓存），0 个结论不一致</span></div>
+<div class="stat"><b>90 / 90</b><span>仓库级切片检查在未参与调参的真实 agent 提交上，与完整检查完全一致（含 70 个失败证明）</span></div>
+<div class="stat"><b>0 漏判</b><span>我们的可信检查；VeruSAGE 漏 45，Verus <code>--no-cheating</code> 漏 24，SeVerus 漏 62</span></div>
+<div class="stat"><b>118 个</b><span>证明维护基准任务，来自 6 个真实项目（Verus 与 CBMC）的发布历史</span></div>
+<div class="stat"><b>83 / 101</b><span>改了规格角色代码的提交里，PR 文本没提到规格变化的个数（“规格并不冻结”）</span></div>
+<div class="stat"><b>$0.50</b><span>迁到新服务器（11-29）以来的全部 API 花费（CI/CD 意图标注）</span></div>
+</div>
+<h3>最重要的几个结论</h3>
+<ul>
+<li><b>7–10 月的 skill learning 没有得到稳定增益：</b>SkillOpt 在测试集上无稳定提升，hint 增强 +2.5 pp 但置信区间跨零且更费资源。<b>文字技能卡片也没有带来可迁移的提升。</b>无论是从轨迹里提取的卡片、经典 SMT 想法卡片，还是从同任务前后版本学到的卡片，端到端都没有显著帮助（例如进化得到的卡片 1.29×，经典想法卡片 0.94×、不显著）。</li>
+<li><b>搜索和进化能让证明明显更便宜，但这是“搜索的功劳”，不是“学到的技能”。</b>进化改写把 12 个重证明的开销降到人类证明的 0.42×（剪枝只有 0.73×）。</li>
+<li><b>Verus 的单次调用有固定开销，对轻量和失败的调用占主导；</b>保持验证器常驻、在仓库里做切片、缓存完全重复的请求，可以把这部分去掉，而且不改变任何一个结论。</li>
+<li><b>交互式单文件场景下 Verus 只占整个 agent 过程约 1% 的时间，</b>所以加速的价值在并行 rollout、批量评测和仓库级检查。</li>
+<li><b>证明维护是真实的痛点</b>（AWS-LC、s2n-tls、Sui 等都因维护成本关过证明），空白在“真实发布历史上的修复成本规律”和“允许有依据的规格变化的门禁”。修复方法本身还没有任何 agent 数据（实验已就绪，等 DeepSeek 充值）。</li>
+</ul>
+</section>
+
+<section id="timeline">
+<h2>时间线</h2>
+<div class="timeline">
+<div class="ev"><span class="d">07-04 ~ 07-14</span>　组会提出用 InfoGain（轨迹让参考证明更“可预测”的程度）当奖励；QwQ 动作级试点未过门槛，7-13 停止。</div>
+<div class="ev"><span class="d">07-11 ~ 07-22</span>　ATLAS 失败分类（40 个任务、28 个失败码）；从前沿模型“免交互”轨迹蒸馏知识（语料 9,383 条）；Qwen 能力校准。</div>
+<div class="ev"><span class="d">07-26 ~ 08-05</span>　三目标技能演化（token / 小模型 / InfoGain）；诊断出“整篇 prompt 反复重写不是累积记忆”。</div>
+<div class="ev"><span class="d">08-06 ~ 08-26</span>　在 VeruSAGE 上复现 SkillOpt；固定 40/20/20 划分；四模型 test-20 评测。</div>
+<div class="ev"><span class="d">09-08 ~ 09-29</span>　DeepSeek 增强、生成 hint 分叉、技能卡片与检索；9-29 组会定下“从零开始评测、以 SkillOpt 为基线”。</div>
+<div class="ev"><span class="d">10-01 ~ 10-11</span>　40 题主比较（增强 vs SkillOpt）；DeepScientist 自主研究试点。</div>
+<div class="ev"><span class="d">11-06 ~ 11-09</span>　组会提出“证明时间作为 skill learning 的奖励”；完成证明时间测量研究；导师建议 AlphaEvolve 式自我进化改写。</div>
+<div class="ev"><span class="d">11-22</span>　三件事同时开始：读 AXLE 论文，开始 Verus 加速；提出 CI/CD 验证想法并做文献侦察；起草“版本间安全证明维护”提案。</div>
+<div class="ev"><span class="d">11-23</span>　为加速线和维护线各设长期目标（做到论文）；加速线建分支 <code>feat/verus-speed-20261123</code>；维护线建私有仓库，基准扩到 118 个任务。</div>
+<div class="ev"><span class="d">11-28 ~ 11-29</span>　迁移到新服务器；加速线第 4 轮（并发、内存、轨迹回放、基线对比）；另一个会话完成 CI/CD 深度综述与意图小实验。</div>
+<div class="ev"><span class="d">12-01</span>　SeVerus 基线完成；证明修复小实验（&lt;$10）的 agent、沙箱和花费上限全部接好，等 DeepSeek 充值。</div>
+</div>
+</section>
+
+<section id="origin">
+<h2>起点与总目标</h2>
+<p>整个项目的名字是 <b>Verus skill learning</b>：让 LLM agent 在写 Verus 证明时，学到可以迁移到新任务的“技能”（skill），而不是只在单个任务上调 prompt。这个目标从 7 月一直延续到 11 月初，11-07 你又强调过一次：</p>
+<blockquote>另外我们目前这个项目的目标还是尝试将可迁移的信息skill的<span class="who">— 2026-11-07</span></blockquote>
+<p>评测平台始终是 VeruSAGE（从真实 Verus 项目抽出的单文件证明任务）。研究路线大致是：</p>
+<ol>
+<li><b>找奖励信号</b>（7 月）：InfoGain → 证明时间（11 月）；</li>
+<li><b>找技能载体</b>：整篇 prompt / SKILL.md 演化（7–8 月）→ SkillOpt（8 月）→ 小卡片 + 检索 + hint 分叉增强（9–10 月）；</li>
+<li><b>11 月下旬转向</b>：技能的可迁移增益一直不稳定，于是分出两条有论文目标的长线，见阶段三、四。11-23 你为这两条线各设了“做到底、做到论文”的长期目标。</li>
+</ol>
+</section>
+
+<section id="p1">
+<h2>阶段一（7 月 ~ 10 月）：skill learning 主线</h2>
+<h3>各段的动机、做法与数字</h3>
+<table>
+<tr><th>时间</th><th>动机</th><th>做了什么 / 关键数字</th><th>结论 → 下一步</th></tr>
+<tr><td>7/4–7/14<br>InfoGain 奖励</td><td>7/4 组会：IG = score(参考证明 | 轨迹, 产物) − score(参考证明 | 轨迹) 作为奖励</td><td>QwQ 动作级 IG 平均 −0.2079 bits，只有 2/6 个状态为正，7/13 停止。Qwen3.6-27B 三目标 IG：完整证明在 6/6 状态为正且胜过无关 / 打乱对照，但只有 3 条轨迹、6 个状态（复核为 WARN）。离线规则挖掘：通用规则覆盖 1,038 个失败、误停率 0.113；motif 覆盖 227、误停率 0.005</td><td class="mid">IG 降为次要的离线指标</td></tr>
+<tr><td>7/11–7/22<br>ATLAS / 免交互蒸馏 / Qwen 校准</td><td>7/17 组会：先从前沿模型成功轨迹蒸馏，再注入留出的修复任务；“胜过免交互”= 解出率相当但 token 显著更少，或让小模型逼近前沿模型</td><td>ATLAS 在 40 个任务上归纳 28 个失败码；Qwen 与 gpt-5.6-sol 8 例中 7 例标签一致，盲评质量 36/48 对 45/48。语料 9,383 条（3,347 训练 / 3,015 开发 / 3,021 封存）。R041A：H0、H1 都 5/9，蒸馏 prompt H2 只有 4/9，token 4.449M 对 3.503M（Qwen 调用 Verus 被权限拒绝，存在混杂）</td><td class="neg">全局 prompt 蒸馏无效</td></tr>
+<tr><td>7/26–8/5<br>三目标技能演化</td><td>分别以 token、小模型、InfoGain 为优化目标演化 SKILL.md</td><td>token 线最佳 51,497 对 H0 52,350（−1.63%），R1–R6 不单调；小模型所有技能都解同样的 2/4 且 token 更多；单题过拟合：筛选时 −29.87%，确认时只剩 −5.64%（在 H0 波动内）</td><td class="neg">“整篇 prompt 反复重写”不是累积记忆 → 转向小卡片 + 检索</td></tr>
+<tr><td>8/6–8/26<br>SkillOpt on VeruSAGE</td><td>复现 SkillOpt，看能否提升</td><td>修复截断后 S0 6/20；换 GPT-5.6 Sol 当优化器仍 4/20。8/13 改用 Codex harness。固定 40/20/20 划分上 DeepSeek Pro：S0 13/20 → E1 14/20 → E3 15/20（actor 累计 $35.36）。四模型 test-20（见下表）。还发现本地 7 月版 Verus 与官方版本不一致</td><td class="mid">选择集上只差 ±1–2 题、单次运行；test-20 无稳定增益</td></tr>
+<tr><td>9/8–9/29<br>DeepSeek 增强 / hint / 卡片</td><td>用 hint 分叉给 SkillOpt 制造对比经验；做可检索的卡片库</td><td>verifier-gated Patch-F1 进度指标 AUC 0.889。生成 hint 的续跑 38 条中 36 条通过双重验证，但有 hint 的 v1、v2 各 18/19，无 hint 对照反而 19/19。hint 可见的 SkillOpt 产出 4 张卡，其机制在原轨迹里都已出现。卡片诊断 18/18 只支持“局部提醒”作用。9/24 起不能用 GPU。9/29 组会：评估必须从零开始，SkillOpt 为基线</td><td class="mid">卡片 ≈ 提醒，不是新知识</td></tr>
+<tr><td>10/1–10/11<br>40 题主比较 + DeepScientist</td><td>10/1 组会：40 题对比 SkillOpt，用 DeepSeek，10/9 出初步结果</td><td>train40 在 1800 s 预算下 39/40（历史 600 s 为 23/40）。38 个源、114 个分叉，原始 63 张卡、增强 78 张卡。<b>val20 × 2（10/7）：</b>initial / native / original-only 都是 31/40，augmented 32/40，+2.5 pp，置信区间 [−5, +10]，不确定；共同解出的任务上 prompt +47.3%、成本 +27.6%。repaired78：15/20 → 16/20（成本约 −25%）；强制检索指导 16/20 → 13/20；Executive 试点 9/12 → 11/12，重跑 14/20 → 15/20。所选 304 条记录成本约 $45.74。DeepScientist 自主研究试点：四臂都是 6/8</td><td class="neg">没有证明稳定增益</td></tr>
+</table>
+<h3>8/21 四模型 test-20（单次 rollout，blank / S1 / S2）</h3>
+<table>
+<tr><th>模型</th><th>blank</th><th>S1</th><th>S2</th></tr>
+<tr><td>GPT-5.6 Sol</td><td class="num">18</td><td class="num">17</td><td class="num">17</td></tr>
+<tr><td>DeepSeek V4 Pro</td><td class="num">14</td><td class="num">14</td><td class="num">14</td></tr>
+<tr><td>GLM-5.3</td><td class="num">15</td><td class="num">15</td><td class="num">16</td></tr>
+<tr><td>Qwen3.8-27B</td><td class="num">3</td><td class="num">5</td><td class="num">6</td></tr>
+</table>
+<p class="small">S1 指 E1 被接受的技能（推断，原记录没有明写）；S2 = E3。</p>
+<h3>这一阶段留下的结论</h3>
+<ul>
+<li>整篇技能文档反复重写的演化方式不稳定、不单调；筛选时的收益在确认时缩水，落回基线方差内。</li>
+<li>窄领域知识无条件注入会造成负迁移（原本能解的任务开始超时）→ 设计成“短核心 + 带触发条件、可弃权的卡片”。</li>
+<li>hint / 分叉增强：+2.5 pp 不确定且更费资源；“读到卡片”不等于“用上卡片”；强制检索指导反而退步。</li>
+<li>IG 只是代理指标，不能替代真实解出率。</li>
+<li>基础设施问题经常干扰结果：Verus 版本不一致、输出截断、API 限流等。</li>
+</ul>
+<p class="small">数据与模型：VeruSAGE（AC / AL / IR 等项目，MA / NR 封存；后期加入 OS / NR 重任务），固定 40 训练 / 20 选择 / 20 测试；模型有 DeepSeek V4 Pro / Flash（主力）、GPT-5.6 Sol / GPT-5.5（Codex，优化器或基线）、GLM-5.3、Qwen3.6 / 3.8-27B、QwQ；工具有 Verus + Lynette 双重验证、Codex CLI、SkillOpt、Trace2Skill。</p>
+</section>
+
+<section id="p2">
+<h2>阶段二（11-06 ~ 11-09）：证明时间作为奖励信号</h2>
+<h3>动机</h3>
+<blockquote>proof time 作为 skill learning 的奖励信号 这个是我需要你做的……看看到底什么样的行为会影响proof time 以及一些优化方式？……研究一些方法能否让agent learn到如何写更快的proof？<span class="who">— 你的原话，2026-11-06（组会之后）</span></blockquote>
+<blockquote>另外我们目前这个项目的目标还是尝试将可迁移的信息skill的<span class="who">— 2026-11-07，明确目的仍是可迁移技能</span></blockquote>
+<p>导师在 11-09 的建议：用 AlphaEvolve / OpenEvolve 的方式自我进化已有证明，程序和规格固定，只要验证通过证明可以任意变形；从“改写前 → 改写后”这种可归因的成对样本里学技能。</p>
+<h3>发现</h3>
+<table>
+<tr><th>问题</th><th>结果</th></tr>
+<tr><td>怎么可靠地度量证明开销</td><td>Verus 0.2025.09.12 自报的 per-function rlimit 有滞后、不准。改用 <b>SMT 日志重放</b>得到精确 Z3 rlimit：固定种子下确定，与 Z3 时间在重任务上的对数相关 0.86。秒数在共享机器上不可靠。</td></tr>
+<tr><td>人类 vs DeepSeek 的证明谁更贵</td><td>50 个任务上基本持平（1.03×）。</td></tr>
+<tr><td>开销来自哪里</td><td>规格定义展开、prelude 公理、case split；<b>不是</b>多余的 assert 或用户写的量词。</td></tr>
+<tr><td>简单改动能省多少</td><td>68 个重证明（SMT &gt; 2 s）里，13 个靠删一条多余的大谓词 assert 或加 <code>spinoff_prover</code> 就能省 30% 以上（中位 0.72×，例如 30 s → 11 s）。</td></tr>
+<tr><td>写进 SKILL 的速度规则（端到端 A/B，约 $38.6）</td><td>规则 SKILL 0.972×（p = 0.03），解出 57 对 51；“先测再清理”流程 0.952×（p = 0.18）。重任务上同一题不同解法的开销可差 4 倍</td></tr>
+<tr><td>LLM 直接优化</td><td>DeepSeek 的优化改动几乎无效（几何平均 0.956），大部分改动是空操作。</td></tr>
+<tr><td>无 LLM 的精确开销搜索</td><td>67 个人类重证明上 0.781×。</td></tr>
+<tr><td>进化改写（OpenEvolve 式）</td><td class="pos">12 个重任务上开销降到人类证明的 0.42×，剪枝只有 0.73×；扩展剪枝 0.68×。</td></tr>
+<tr><td>从进化对学到的卡片能否迁移</td><td class="neg">端到端 1.29×（更差）；经典 SMT 想法卡片 0.94×，不显著。文字指导没有让 DeepSeek 在留出任务上比随机更会找昂贵语句。</td></tr>
+</table>
+<p><b>结论：</b>“更快的证明”可以靠搜索得到，但没能变成可迁移的文字技能。这直接导致 11-22 换个角度：不教模型写更快的证明，而是让<b>验证本身</b>变快、变可信。</p>
+</section>
+
+<section id="p3">
+<h2>阶段三（11-22 →）：Verus 验证加速，“AXLE for Verus”</h2>
+<h3>动机（你的原话）</h3>
+<blockquote>请你获取一下他们工作的最新版本……尝试搞明白他们的performance的提升来自于多少的方面。我们在verus上也遇到同样的速度优化问题，请你尝试像AXLE一样，尝试获取Verus上的编译baseline……最终目标是使我们最终编译Verus速度变快……最好还能有一些对于LLM写证明时如何写的更快的指导……<span class="who">— 2026-11-22</span></blockquote>
+<blockquote>这是否是由于我们考虑的verus证明太简单了，都是file级别的，还没有到10k+repo那种 …… 你试一下大规模仓库的 …… 为什么你之前做思考的时候这么表层 …… 请你参考相关的research skill 比如aris，自己去按照这个方向auto research一下<span class="who">— 2026-11-23 的几次纠偏</span></blockquote>
+<p>约束：不做 LLM agent 端到端实验（比较原生 Verus 速度）；补丁不对外、不向 verus-lang 提交；在自己的分支上少量 commit。</p>
+
+<h3>调研结果</h3>
+<table>
+<tr><th>工作</th><th>做了什么</th><th>和我们的关系</th></tr>
+<tr><td>AXLE（arXiv 2606.26442，Lean）</td><td>服务端闭源，GitHub 只有 Python 客户端。收益来源：预加载 Mathlib（中位 5.14 s → 1.05 s）、不重放环境、并发；另有缓存和可信检查</td><td>我们要搬到 Verus 的配方：常驻环境 + 缓存 + 可信检查</td></tr>
+<tr><td>VeruSAGE-Bench（2512.18436）</td><td>从 Verus 项目抽出 849 个单文件任务，依赖证明体被替换成桩</td><td>主要测试集；它的检查器有漏洞（见下）</td></tr>
+<tr><td>SeVerus（2611.07194）</td><td>整项目 Verus 基准生成器，带防作弊检查器</td><td>可信检查的基线；不测求解开销</td></tr>
+<tr><td>Tunable Automation（2512.03926）</td><td>调 Verus 量词自动化；指出“更少 assert 不一定更快”</td><td>无引导的删 assert 已被他们否定</td></tr>
+<tr><td>Axolocl（CAV 2025）、Mariposa / Shake</td><td>查询层面的证明局部化；SMT 不稳定性（约 78% 归因于无关上下文）</td><td>上下文影响开销的机制</td></tr>
+<tr><td>ProofOptimizer、ImProver、Lean Refactor 等</td><td>LLM 在 Lean 里缩短证明、降编译开销</td><td>同目标，不同证明器</td></tr>
+</table>
+
+<h3>基线：时间花在哪</h3>
+<ul>
+<li>802 个能验证的 VeruSAGE 人类证明：SMT 占总时间 64%，但 68% 的文件是轻量的（SMT &lt; 0.2 s，SMT 只占它们时间的 5%）；10% 的重文件占全部时间的 64%。</li>
+<li>每次调用的固定开销中位约 0.6 s，其中 vstd 导入 173 ms。</li>
+<li>新版 Verus 0.2026.11.02 不是加速：只有 461/849 个文件原样通过（旧版 802），每文件慢 2.1 倍。</li>
+<li>仓库级：NRKernel 79 s、Anvil 控制器 175 s；只验一个函数也要 7.4 s / 16 s，几乎全是整 crate 前端。</li>
+</ul>
+
+<h3>四轮实验的发现</h3>
+<table>
+<tr><th>方向</th><th>结果</th><th>判断</th></tr>
+<tr><td>常驻验证器（约 100 行补丁，两个 Verus 版本）</td><td>单文件中位延迟 0.53× / 0.49×（旧版轻量 / 失败），新版 0.41× / 0.35×；1049 + 661 次请求结论全一致</td><td class="pos">核心贡献</td></tr>
+<tr><td>负载下（160 任务，并发 1~16）</td><td>旧版延迟 0.57×、CPU 0.80×，吞吐 1.25× → 1.07×；新版吞吐 2.1~2.3×、CPU 0.45×</td><td class="pos">成立</td></tr>
+<tr><td>长时间运行的内存</td><td>2000 次请求后涨到 21.8 GB，原因是 glibc 内存池碎片；<code>MALLOC_ARENA_MAX=2</code> 后稳定在 430 MB，延迟不变</td><td class="pos">找到并修复</td></tr>
+<tr><td>真实 agent 调用回放（370 个过程、2943 次调用，不花 API）</td><td>每个过程验证时间 0.50×，加精确缓存 0.34×；24% 的调用重复之前的文件</td><td class="pos">最接近真实使用的证据</td></tr>
+<tr><td>Verus 自带 <code>--verify-function</code> 基线</td><td>它 0.88×，常驻 0.84×，两者叠加 0.69×；13 个任务在只验单函数时通过/失败结果改变</td><td class="mid">互补</td></tr>
+<tr><td>仓库级函数切片（把其他函数体换成桩）</td><td>7 个项目上 0.25~0.52×；与完整检查一致：81/81、44/44（调参集），90/90（未调参的真实 agent 提交，70 个失败证明）</td><td class="pos">核心贡献，只当过滤器、最终仍做完整检查</td></tr>
+<tr><td>可信检查</td><td>VeruSAGE 检查器放过 <code>assume (false)</code>（带空格）45 个；<code>--no-cheating</code> 漏 24 个削弱规格的作弊、错拒 80/101 诚实证明；SeVerus 漏 62 个属性写法的 <code>external_body</code>；我们 0 漏、错拒 35/101</td><td class="pos">贡献</td></tr>
+<tr><td>文件打包成一个 crate</td><td>轻量通过的文件 CPU 0.56×、墙钟 1.57×；有重文件和失败文件时净亏（CPU 1.18×）；一个临界证明在批里翻转</td><td class="mid">有条件</td></tr>
+<tr><td>按精确开销在仓库里改写证明</td><td>14/22 NRKernel、13/20 Anvil 函数变便宜（最好 0.39×、0.25×），但整仓只有 0.917× / 0.932×</td><td class="mid">收益小</td></tr>
+<tr><td>把 <code>assert … by</code> 提成引理</td><td>工具可用（176/207 个引理能验证），但开销 1.06×</td><td class="neg">负结果</td></tr>
+<tr><td>同一函数在不同上下文的开销</td><td>最初看到的大差异主要是模块求解器一次性初始化被记到第一个函数头上；分开后平均差异 &lt; 8%，但单个函数仍在 0.62×~1.90× 之间</td><td class="mid">修正后的谨慎结论</td></tr>
+<tr><td>结果缓存（早期判断）</td><td>交互式单文件 episode 里只有约 8% 重复调用、Verus 约占 1% 时间</td><td class="neg">对单 agent 不值得</td></tr>
+</table>
+
+<h3>论文判断</h3>
+<p>同模型系列的评审认为三条主张（常驻 + 切片、可信检查、上下文依赖）都只是“部分支持”，适合写成 AXLE 风格的 workshop 论文：系统 + 测量，负结果作为经验教训一节。补丁和工具如果公开，可以考虑 CAV/TACAS 工具论文。最大的软肋：单 agent 交互场景中 Verus 只占约 1% 时间，所以收益要用并行 rollout / 批量评测来讲。详见 <code>verus-speed/PAPER_DECISION.md</code>。</p>
+</section>
+
+<section id="p4">
+<h2>阶段四（11-22 →）：版本间证明维护（CI/CD 验证）</h2>
+<h3>动机（你的原话）</h3>
+<blockquote>我有个想法，我们能否做CICD的verification，这个一方面是维护repo的某些安全性质，也可以是证明对于大型ai infra的优化是保持等价性的……不能将问题范围限制的太小了，我们要做具有泛化性，一定程度能够解决github 反复merge的问题……不要自己去尝试新建一套IR<span class="who">— 2026-11-22</span></blockquote>
+<blockquote>这里我的愿景其实是，我们维护一个软件的某些安全属性，然后查看每次pr的修改是否违背的这些安全属性？……软件release或者目前使用的当前版本是要求时刻不能有明显漏洞的……对于这些pr，我们可以每个增量的在之前已有的证明上做修改，然后再编译，而我们研究的主题就是如何让这个修改和编译更可规模化。<span class="who">— 2026-11-23</span></blockquote>
+<h3>问题定义</h3>
+<div class="card">给定第 k 个已验证点（代码、冻结的规格、证明）和到第 k+1 个点的上游改动，产出重新验证通过的 k+1，或者报告改动违反了某条性质。研究主题：让“改证明再重验”的代价随<b>改动大小</b>增长，而不是随<b>仓库大小</b>增长。中间提交允许验证不通过。</div>
+<h3>最初的文献侦察（11-22）</h3>
+<ul>
+<li>约 170 条文献，多数只核对摘要。已饱和：单快照证明生成、函数级等价检查、GPU kernel 等价、一次性整二进制证明。</li>
+<li>空白：跟着 PR 流走的验证（与改动成比例的证明修复、新旧版本差分保证、并发合并下的可靠性）。</li>
+<li>验证结果缓存与依赖分析（Boogie/Dafny 2015、F*、iCoq、z3cache）是已有工作，只能当基线。</li>
+<li>独立审稿打分：重要性 7、新颖性 4、方法简洁 8、评测可靠性 4、可行性 7 → 改为“基准为第一贡献”，方法只声称超过强基线（同一 LLM + 限定范围验证 + 查询缓存）的部分。</li>
+</ul>
+<h3>基准（118 个任务）</h3>
+<table>
+<tr><th>来源</th><th>性质</th><th>验证器</th><th class="num">任务</th></tr>
+<tr><td>Anvil</td><td>Kubernetes 控制器活性（非安全，开发集）</td><td>Verus</td><td class="num">49</td></tr>
+<tr><td>mlkem-native</td><td>内存安全</td><td>CBMC</td><td class="num">23</td></tr>
+<tr><td>s2n-tls</td><td>内存安全</td><td>CBMC</td><td class="num">19</td></tr>
+<tr><td>Atmosphere</td><td>内核隔离、内存安全</td><td>Verus</td><td class="num">12</td></tr>
+<tr><td>mldsa-native</td><td>内存安全</td><td>CBMC</td><td class="num">10</td></tr>
+<tr><td>Vest</td><td>解析器内存安全、无 panic</td><td>Verus</td><td class="num">5</td></tr>
+</table>
+<p class="small">构造：取一个同时改了代码和证明的提交，只撤回它对已有证明的改动，用该提交钉住的验证器版本跑项目自己的 CI 命令；能验证 → 撤回后不能验证，就是一个任务，人当时的改动是参考答案。破坏类型：编译 46、构建 37、验证 34、配置 1。</p>
+<h3>发现</h3>
+<ul>
+<li><b>多数破坏不是小改动：</b>Anvil 的 24 个编译失败里只有 3 个是纯粹的小 token 改动。</li>
+<li><b>失败数不代表难度：</b>s2n-tls 一次 13 行的修复对应 144 个 harness 同时失败。</li>
+<li><b>验证器漂移</b>是第三个破坏来源：vostd 跟踪 Verus 主线但不记版本，3 天前的提交已编译不过。</li>
+<li><b>CBMC 影响分析</b>（goto-diff）：召回 100%（s2n-tls 1145/1145、mlkem-native 240/240），可跳过 56% / 90%。</li>
+<li><b>Verus 上</b>对 SMT 查询做切片，比精确查询缓存只多复用 0~18 个百分点：规格改动的影响面很广。12-01 的新测量印证：SMT 切片影响清单在 5 个 Anvil 任务上列出 61/61、73/73、80/114、111/196、26/380 个函数，只有最后一个真正缩小了范围。</li>
+<li><b>二进制层</b>（cJSON 9 对提交）：改一个函数时普通链接让约 88% 函数地址移动，保持布局模式只影响 3 个。</li>
+</ul>
+<h3>修复实验（还没有数据）</h3>
+<p>三组条件：只能做整目标检查 / 可单独检查函数或模块（强基线）/ 再加影响清单。12-01 已接好 Codex + DeepSeek agent，放在 bwrap 沙箱里（看不到参考答案和 git 历史，执行命令不联网），按账户余额实时计费、到 $9 自动停。人类参考修复已验证能通过最终检查与“只许改证明”规则。<span class="neg">卡在 DeepSeek 余额为 −0.25 USD。</span></p>
+</section>
+
+<section id="p5">
+<h2>阶段五（11-29）：CI/CD 验证深度综述</h2>
+<p>六路文献调研 + 关键出处逐条核实 + 118 个任务上的“PR 意图”小实验（DeepSeek，约 $0.50）。完整报告在 CI-CD-Verification 仓库 <code>docs/survey_2026-11/REPORT_zh.md</code>。</p>
+<h3>一页结论</h3>
+<ol>
+<li><b>是好问题，但换讲法：</b>不讲“会修证明的 agent”（更强的模型会吃掉它），讲<b>改动的代价</b>——一次改动让多少证明失效、修复花多少、哪些可以可靠跳过、哪些改动其实改了规格。</li>
+<li><b>空白真实但更窄：</b>证明修复、从提交历史挖任务、增量重验各自都有人做；没人做的是交集——真实发布历史上、针对 SMT 和有界模型检查，修复成本随改动大小的规律。</li>
+<li><b>动机证据强：</b>AWS-LC 2024 年禁用椭圆曲线 SAW 证明至今未恢复；s2n-tls 2020 年关掉 TLS 1.3 握手证明、HMAC 证明 2025 年被重构打破未修；Sui 移除全部 Move 规格。触发点几乎都是“性质不变的重构”。</li>
+<li><b>“人的意图”是新切入点：</b>101 个改了规格角色代码的提交里，83 个 PR 文本没提；声称“行为不变”的 31 个 PR 里 25 个改了规格角色代码。现有防作弊门禁都假设规格冻结。</li>
+<li><b>下游应用：</b>AI 基础设施恰好是唯一没有可重放历史的领域；目前有数据的最好故事是“AI agent 脚下的沙箱层”（Wasmtime/Cranelift、Firecracker）。TensorLean（PTX 层验证 149 个 GPU kernel 实例，发现 44 个 bug）是极好的动机，但代码未发布、暂不能评测。</li>
+<li><b>时间窗口约 6~12 个月：</b>DeepMind、CMU（DARPA PROVERS）、微软、ETH 都把“证明随代码演化”列为下一步。</li>
+</ol>
+<h3>文献地图</h3>
+<table>
+<tr><th>能力</th><th>状态</th></tr>
+<tr><td>只重验输入变了的义务（iCoq、Leino &amp; Wüstholz、F* hints、Mathlib 缓存）</td><td>已解决，是基线</td></tr>
+<tr><td>证明修复：符号方法（PUMPKIN、Sisyphus）/ LLM（EquiVM、CAPRI、Lean Pool）</td><td>已有，限 Coq/Lean 或规模小</td></tr>
+<tr><td>从提交历史挖证明任务（PRISM、CoqDev、APE-Bench）</td><td>已有，限 Coq/Lean</td></tr>
+<tr><td>从 PR 文本推断改动规格（PatchGuru、Testora）</td><td>仅测试侧</td></tr>
+<tr><td><b>修复成本随改动大小的规律</b></td><td class="neg">空白</td></tr>
+<tr><td><b>Verus / CBMC / Kani 等的提交历史证明维护基准</b></td><td class="neg">空白（现有 Verus 基准都是“快照上删证明”）</td></tr>
+<tr><td><b>跨提交区分语义破坏与求解器不稳定</b></td><td class="neg">空白</td></tr>
+<tr><td><b>允许有依据的规格改动的完整性门禁</b></td><td class="neg">空白</td></tr>
+</table>
+<h3>七个想法（按价值排序，前三个可组成一篇论文主线）</h3>
+<ol>
+<li><b>改动代价定律</b>：失效集、修复放大率、可跳过率与召回，对改动大小 / 仓库大小 / 意图 / 验证范式做回归。</li>
+<li><b>以意图为条件的门禁</b>（最有新意）：重构只许动内部契约且需等价；修 bug 要求旧代码某条义务不过；加功能允许扩展规格但需人审；改规格本身不能自动放行。</li>
+<li><b>契约差分可接受性检查</b>：新旧契约分成语法等价 / 耦合关系下等价 / 加强 / 削弱，前两类自动放行。</li>
+<li><b>依赖限定的修复</b>：用失效集同时限定 agent 读什么、内层循环验什么（原方案核心，唯一需要付费实验的部分）。</li>
+<li><b>“被关掉的证明”复活基准</b>：AWS-LC 椭圆曲线、s2n-tls HMAC。</li>
+<li><b>语义破坏 vs 不稳定破坏</b>（已碰到一例：mlkem-native 的“破坏”其实是贴着超时线的证明超时）。</li>
+<li><b>不可信缓存上的可信增量门禁</b>（对照 riemann.verifytask.cn 的做法）。</li>
+</ol>
+<p>暂定题目：<i>验证软件中“改动的代价”：基准、规律与以意图为条件的门禁</i>。投稿：测量与基准为主投 ICSE/FSE/OOPSLA；沙箱故事做实可考虑 OSDI/SOSP 或安全会议。</p>
+</section>
+
+<section id="now">
+<h2>现状与计划（2026-12-02）</h2>
+<table>
+<tr><th>线</th><th>状态</th><th>下一步</th></tr>
+<tr><td>Verus 加速</td><td>4 轮实验完成，SeVerus 基线完成；代码在 <code>feat/verus-speed-20261123</code>（已推送）</td><td>用回放数据估算并行 rollout 吞吐；更多项目上的切片；查清个别函数上下文开销大变的原因；写 workshop 论文</td></tr>
+<tr><td>证明维护</td><td>基准 118 个任务、刻画、影响分析完成；修复实验已接好</td><td>DeepSeek 充值后跑 &lt;$10 小实验（5 个任务 × 3 组条件）；扩大基准到 300+；违反性质的实例</td></tr>
+<tr><td>CI/CD 综述</td><td>报告完成（另一个会话负责）</td><td>意图标注人工审核、契约差分原型、意图门禁试验</td></tr>
+<tr><td>skill learning / 证明时间</td><td>阶段性结论已写（卡片不迁移、搜索有效）</td><td>暂停，结论并入上面两条线</td></tr>
+</table>
+<h3>需要你决定的</h3>
+<ul>
+<li>给 DeepSeek 充值（建议 10~15 美元），修复小实验才能跑。</li>
+<li>Verus 加速是否按 workshop 范围写论文；补丁和工具能否作为 artifact 公开。</li>
+<li>CI-CD-Verification 仓库有 5 个未推送 commit（另一会话的工作，远端走 SSH，本机无 key）。</li>
+</ul>
+<h3>花费</h3>
+<p>新服务器上的 API 花费累计约 $0.50（全部是 CI/CD 意图标注）。更早的阶段在旧服务器上另有花费，记录在各实验条目里。</p>
+</section>
+
+<section id="gloss">
+<h2>名词</h2>
+<table>
+<tr><td><b>Verus</b></td><td>Rust 的 SMT 验证器：在 Rust 代码里写规格和证明，交给 Z3 检查。</td></tr>
+<tr><td><b>VeruSAGE</b></td><td>从真实 Verus 项目抽出的 849 个单文件证明任务，本项目的主要测试集。</td></tr>
+<tr><td><b>rlimit</b></td><td>Z3 的资源计数，确定性的“证明开销”，比秒数稳定。</td></tr>
+<tr><td><b>常驻验证器</b></td><td>让 Verus 进程一直活着、每次只换输入文件，省掉每次启动和导入 vstd 的固定开销。</td></tr>
+<tr><td><b>切片</b></td><td>只检查仓库里一个函数时，把其他函数体替换成桩，前端处理量大降；只当过滤器，最终仍做完整检查。</td></tr>
+<tr><td><b>可信检查</b></td><td>验证通过之外，再确认候选没有用 assume / admit / external_body 等逃生口、没有改弱规格。</td></tr>
+<tr><td><b>已验证点</b></td><td>发布版本、分支同步等要求证明必须通过的提交；中间提交可以是红的。</td></tr>
+<tr><td><b>CBMC / goto-diff</b></td><td>C 的有界模型检查器；goto-diff 比较改动前后的 goto 程序，判断哪些 harness 需要重验。</td></tr>
+<tr><td><b>AXLE</b></td><td>Lean 的快速验证服务（常驻 Mathlib 环境 + 缓存 + 可信检查），本项目加速线的参照。</td></tr>
+</table>
+</section>
+
+</main>
+</body>
+</html>
