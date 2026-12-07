@@ -112,16 +112,33 @@ def strip_proof(body: str) -> str:
         s = s[: m.start()] + s[e:]
     out = []
     i = 0
-    for m in re.finditer(r"\bassert\b|\blet\s+(ghost|tracked)\b|\bbroadcast\s+use\b", s):
+    for m in re.finditer(r"\bassert\b|\blet\s+(ghost|tracked)\b|\bbroadcast\s+use\b"
+                         r"|\b(hide|reveal|reveal_with_fuel)\s*\(", s):
         if m.start() < i:
             continue
-        # skip to end of statement: matching ';' at depth 0
+        if m.group(2) and s[: m.start()].rstrip()[-1:] not in (";", "{", "}"):
+            # hide/reveal only count as ghost statements at statement start, so an
+            # exec method call such as `x.hide(..)` is never stripped
+            continue
+        # skip to end of statement: matching ';' at depth 0, or the '}' closing a
+        # `by { .. }` block when no ';' follows (Verus accepts both), so the scan
+        # never swallows the next statement or the enclosing block's brace
         j, depth = m.start(), 0
         while j < len(s):
             if s[j] in "({[":
                 depth += 1
-            elif s[j] in ")}]":
+            elif s[j] in ")]":
                 depth -= 1
+            elif s[j] == "}":
+                depth -= 1
+                if depth < 0:
+                    j -= 1
+                    break
+                if depth == 0:
+                    k = len(s[j + 1:]) - len(s[j + 1:].lstrip())
+                    if s[j + 1 + k: j + 2 + k] == ";":
+                        j += 1 + k
+                    break
             elif s[j] == ";" and depth == 0:
                 break
             j += 1
