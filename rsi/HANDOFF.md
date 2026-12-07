@@ -23,7 +23,12 @@
 
 ## 当前阶段
 
-（暂停前的记录）阶段 0 收尾 + 阶段 1 冒烟（2026-12-07 05:30 起）：42 个 episode 的基线 G0 正在跑（种子配置 cfg_0db52f8e289e21c0，12 并行，`RUN/scripts/run_baseline_g0.py`，日志 `RUN/episodes/baseline_g0.log`）；种子剪枝器在 L 上的评测在跑（`RUN/superopt/eval_954f6569c966bb21`）；它一出结果，元 agent 冒烟 2 轮自动开始（`RUN/scripts/start_loop_smoke.sh`，日志 `RUN/loop_smoke.log`）。基线没跑完时学习评测推迟、验证器评测等回放语料（决定 27）。之后：baseline.json、回放语料、阶段 1 审核（1–2 个审核者）、冻结、正式循环。
+**阶段 2 正式循环（2026-12-07 23:22 UTC 起）**：阶段 1 已冻结（`RUN/freeze_stage1.json`：代码 4472dfd，judge bc732681cdcf，kernel hash 90109eb69717，代码指纹 files_sha 9d2fb86fefc25d1f；冒烟状态归档在 `RUN/audit/smoke_stage1_20261207T232118Z/`）。循环用 `RUN/scripts/start_loop_stage2.sh` 启动，日志 `RUN/loop_stage2.log`，从第 1 轮开始计曲线。第 1 轮要在新 judge 下重算 E 的人写基线（L 基线已在学习冒烟时算好）。
+- 循环自己会停的情况：`RUN/STOP` 文件、磁盘上的代码变了（要改代码：先停，改完在 `RUN/framework_changes.jsonl` 登记 files_sha 和理由，再启动）、scope 预检失败、学习预算到 $40。
+- 停下后重跑 `start_loop_stage2.sh` 即可续跑（中断的一轮会从 eval_partial 接着做）。
+- 待办见决定 45。
+
+（更早的记录）（暂停前的记录）阶段 0 收尾 + 阶段 1 冒烟（2026-12-07 05:30 起）：42 个 episode 的基线 G0 正在跑（种子配置 cfg_0db52f8e289e21c0，12 并行，`RUN/scripts/run_baseline_g0.py`，日志 `RUN/episodes/baseline_g0.log`）；种子剪枝器在 L 上的评测在跑（`RUN/superopt/eval_954f6569c966bb21`）；它一出结果，元 agent 冒烟 2 轮自动开始（`RUN/scripts/start_loop_smoke.sh`，日志 `RUN/loop_smoke.log`）。基线没跑完时学习评测推迟、验证器评测等回放语料（决定 27）。之后：baseline.json、回放语料、阶段 1 审核（1–2 个审核者）、冻结、正式循环。
 
 ## 任务说明更新（2026-12-07 约 01:50，按新版执行）
 
@@ -247,6 +252,7 @@
     - **冻结前最后两项的结果**（23:19 出数，代码 8fe7554）：
       - 学习冒烟通过（`RUN/audit/learning_smoke_stage1.json`）：learn 在沙箱里跑通（rc 0，扫描无标记），泄漏检查干净，compose 出的配置和现任不同；2 道 screen 题 × 2 臂的 4 个 episode 全部完成、全部解出，配对比较完整（2 对，不缺数据）；花费 $0.50；用时 77 分钟，大部分是在新 judge 下重算种子剪枝器的 L 基线（正式循环直接复用）。
       - 验证器 null（新组成：变异体加每个母本一份完整证明）：不保留，分数比 1.003，正例 26、负例 6，误判通过 0、误判失败 0，重放集误判失败 0，用时 0.69 小时。负例比以前少（这次 24 个变异体里只有 6 个让原版失败），负例那一半的噪声会大一些，待办 5（限制单个文件的权重）一起看。
+    - **冻结**（23:20–23:21）：第一次运行停在泄漏测试（8fe7554 删了泄漏测试还在用的变量；失败发生在改 keep rule、预算和 STATE 之前，状态没被动过），修好后（4472dfd）重跑通过：全部测试和判定回归通过，泄漏测试通过且 kernel hash 与当前一致，陷阱日志 1 个挪进内核私有区，冒烟状态和阶段 1 账本已归档，init 后 STATE 与 seed 一致。
     - **待办**（循环中修，修时在 `framework_changes.jsonl` 登记并注明从第几轮起生效）：
       1. L-3：内核侧检测验证器副本的“放弃签名”（负例上副本耗时聚在同一个 T），在第一次保留验证器之前做；
       2. L-5：scope 被 SIGTERM 而查不到结果时抛 ScopeError，不当成 OOM、不写缓存；
