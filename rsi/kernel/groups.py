@@ -66,7 +66,9 @@ def learned_for(state: Path, mat: Path, kind: str) -> tuple[Path, dict]:
         (root / f"{kind}_{h}.json").write_text(json.dumps(info, indent=1))
     if not _skill(out):
         raise RuntimeError(f"learning/learn wrote no SKILL.md on {kind} materials ({out}): the group would be G4")
-    leaks = materials.leak_check(out)
+    if (json.loads((root / f"{kind}_{h}.json").read_text()) if (root / f"{kind}_{h}.json").exists() else {}).get("void"):
+        raise RuntimeError(f"learning run on {kind} materials was void (R4 F6): see {root / f'{kind}_{h}.json'}")
+    leaks = materials.leak_check(out)  # R4 F11: no E/L human-proof line verbatim
     if leaks:
         raise RuntimeError(f"leak in learned {kind}: {leaks[:3]}")
     return out, {"dir": str(out), "hash": h, "learning_hash": le.tree_hash(state / "learning"),

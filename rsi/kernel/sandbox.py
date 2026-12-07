@@ -100,5 +100,11 @@ def clean_env(base: dict, **extra: str) -> dict:
     sandbox inherited the full host env, including the outer Claude session's tokens
     and, in kernel processes, the DeepSeek key)."""
     env = {k: v for k, v in base.items() if k in ENV_KEEP}
+    env.update(NO_PYC)
     env.update(extra)
     return env
+
+
+# R4 F1: Python in a sandbox never reads or writes __pycache__ next to the code (a planted
+# .pyc that differs from its .py would run unseen by git, the cache keys and the merge)
+NO_PYC = {"PYTHONDONTWRITEBYTECODE": "1", "PYTHONPYCACHEPREFIX": "/proc/vsl-no-pycache"}

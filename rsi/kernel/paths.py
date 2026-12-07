@@ -36,4 +36,5 @@ def verus_env() -> dict:
     env = {k: v for k, v in os.environ.items() if k in keep}
     env.update(RUSTUP_HOME=str(CACHE / "rustup"), CARGO_HOME=str(CACHE / "cargo"))
     env["PATH"] = f"{CACHE / 'cargo/bin'}:{env.get('PATH', '')}"
+    env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONPYCACHEPREFIX="/proc/vsl-no-pycache")  # R4 F1
     return env

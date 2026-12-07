@@ -14,7 +14,11 @@ RUN/digest/
   profiles/<cfg>/<ep>.md    per-episode profile: timeline of commands / edits /
                             verification calls with exit codes and the first error
                             lines, the model's short messages, the final diff
-  replay_corpus/            the verifier-copy replay corpus files (visible set)
+
+R4 F5 (2026-12-07): a solved episode's profile has its statistics and the exit codes of its
+verification calls only, no commands, no model messages, no final diff (they would hand
+the meta-agent the solver's answers to E tasks); the verifier replay corpus (solver files,
+including passing ones) is no longer copied here.
 """
 from __future__ import annotations
 
@@ -50,6 +54,20 @@ def profile(ep: Path, res: dict) -> str:
              f"tokens={json.dumps(res.get('proxy_usage') or res.get('codex_usage'))[:200]}",
              f"problems={res.get('problems')}", "", "## Timeline (commands truncated; outputs: first error lines only)"]
     ev = sbx.read_regular(ep / "codex_events.jsonl", 500_000_000) or ""
+    if res.get("solved"):
+        codes = []
+        for l in ev.splitlines():
+            try:
+                e = json.loads(l)
+            except ValueError:
+                continue
+            it = e.get("item") or {}
+            if e.get("type") == "item.completed" and it.get("type") == "command_execution" \
+                    and "run_verus" in (it.get("command") or ""):
+                codes.append(f"t={e.get('_t')}s exit {it.get('exit_code')}")
+        lines[-1] = "## Solved: verification calls (exit codes only; commands, messages and the answer are withheld)"
+        lines += [f"- {c}" for c in codes[:200]]
+        return "\n".join(lines) + "\n"
     n = 0
     for l in ev.splitlines():
         try:
@@ -118,13 +136,6 @@ def main() -> None:
                   "verify_share_of_wall": round(sum(r["wrapper_verus_wall_s"] or 0 for r in valid) /
                                                 max(1e-9, sum(r["actor_wall"] or 0 for r in valid)), 3) if valid else None}
     (tmp / "configs.json").write_text(json.dumps(agg, indent=1))
-    corpus = RUN / "verifier" / "corpus_replay.json"
-    if corpus.exists():
-        (tmp / "replay_corpus").mkdir()
-        for it in json.loads(corpus.read_text()):
-            txt = sbx.read_regular(Path(it["path"]))
-            if txt is not None:
-                (tmp / "replay_corpus" / (re.sub(r"[^\w.-]", "_", it["id"])[:150] + ".rs")).write_text(txt)
     (tmp / "README.md").write_text(__doc__)
     shutil.rmtree(OUT, ignore_errors=True)
     tmp.rename(OUT)

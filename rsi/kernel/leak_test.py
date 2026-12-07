@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
 """Leak test: the solver sandbox must not expose any human-written proof.
 
-For every task in E and L (and, without reading them, the held-out e2e tasks)
-we take distinctive lines of the human target proof that do not occur in the
-task's input file, then search the whole filesystem visible inside the
-episode sandbox for them (grep -rF over /, skipping /proc /sys /dev). Also
-checks that agent commands have no network (Codex workspace-write sandbox)
-and that known ground-truth locations are not visible.
+For every task in E and L we take distinctive lines of the human target proof
+that do not occur in the task's input file, then search the whole filesystem
+visible inside the episode sandbox for them (grep -rF over /, skipping /proc
+/sys /dev). Also checks that agent commands have no network (Codex
+workspace-write sandbox) and that known ground-truth locations (where the
+held-out proofs live too) are not visible.
 Pass = 0 hits. Writes RUN/audit/leak_test.json.
 
-Held-out proof lines are used only as grep needles inside this script; they
-are never printed or stored (only per-task hit counts are).
+R4 (2026-12-07): held-out human proofs are no longer read, not even as needles
+inside this script (red line: nobody looks at them); they sit in the same
+ground-truth location as the E/L proofs, which the probes cover. The sandbox
+now carries a real composed solver config and its verifier build as the
+episodes do (F8), and the report records the kernel hash it was run on.
+
+  python3 -m kernel.leak_test [CONFIG_DIR]   (default: the baseline config)
 """
 from __future__ import annotations
 
@@ -47,18 +52,25 @@ def main() -> None:
         (edir / d).mkdir()
     ep.prepare_kernel_ro()
     report = {"tasks": {}, "probes": {}}
-    groups = {"E": s["E"], "L": s["L"], "H_e2e": s["H_e2e"]}
+    groups = {"E": s["E"], "L": s["L"]}
     all_needles = {}
     for g, ids in groups.items():
         for t in ids:
             src = Path(tasks.task(t)["source_path"]).read_text()
-            hp = Path(tasks.human_index()[t]["human"])  # held-out: read only inside this script
+            hp = tasks.human_proof_path(t)
             all_needles[t] = (g, needles(t, hp.read_text(), src))
     nfile = edir / "needles.txt"
     flat = sorted({n for _, ns in all_needles.values() for n in ns})
     nfile.write_text("\n".join(flat) + "\n")
+    # the sandbox as an episode sees it: a real composed config and its verifier build
+    import json as _j
+    cfg = Path(sys.argv[1]) if len(sys.argv) > 1 else paths.RUN / _j.loads((paths.RUN / "baseline.json").read_text())["config"]
+    from kernel import verifier_eval as ve
+    vbuild = ve.build(cfg / "verifier") if (cfg / "verifier/verify").exists() else None
+    extra = [p for p in (cfg, vbuild) if p is not None]
+    report["config"], report["vbuild"], report["kernel_hash"] = str(cfg), str(vbuild), ep.kernel_hash()
     # one grep over the whole visible filesystem inside the sandbox
-    pre = ep.sandbox_prefix(edir)
+    pre = ep.sandbox_prefix(edir, extra_ro=extra)
     # the needle file itself lives in the episode dir: exclude it
     cmd = pre + ["bash", "-c", f"grep -rIlF -f '{nfile}' / --exclude-dir=proc --exclude-dir=sys --exclude-dir=dev "
                                 f"2>/dev/null | grep -v '^{edir}' | head -50"]
@@ -83,7 +95,7 @@ def main() -> None:
     }
     # bound mount points (and their parent skeleton dirs) are expected to be visible
     allowed = [str(edir), str(ep.KERNEL_RO), str(paths.NODE.resolve()), str(paths.CACHE / "rustup"),
-               str(paths.CACHE / "cargo"), str(paths.TOOLCHAIN)]
+               str(paths.CACHE / "cargo"), str(paths.TOOLCHAIN)] + [str(p) for p in extra]
 
     def ok(path: str) -> bool:
         return any(path == a or path.startswith(a + "/") or a.startswith(path + "/") for a in allowed)
@@ -106,7 +118,7 @@ def main() -> None:
     out = paths.RUN / "audit" / "leak_test.json"
     out.parent.mkdir(exist_ok=True)
     out.write_text(json.dumps(report, indent=1))
-    print(json.dumps({k: report[k] for k in ("n_needles", "grep_hits", "positive_control_host_files", "probes", "agent_network", "pass")}, indent=1))
+    print(json.dumps({k: report[k] for k in ("n_needles", "grep_hits", "positive_control_host_files", "probes", "agent_network", "kernel_hash", "pass")}, indent=1))
     subprocess.run(["rm", "-rf", str(edir)])
 
 

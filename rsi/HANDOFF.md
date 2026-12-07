@@ -3,9 +3,27 @@
 任务说明：`tools/PROMPT_rsi_verus_agent_20261207.md`。代码在分支 `feat/proof-superopt-rsi-20261207`，目录 `rsi/`。
 实验产物放在 RUN = `$VSL_RUN`，即 `verus-skill-runs/proof-superopt-rsi-20261207/`，环境变量见 `RUN/env.sh`。
 
+## 暂停点（2026-12-07 07:20 UTC，Claude 5 小时额度用到 98%，发起会话要求暂停；约 07:35 恢复，步骤 1–5 进行中）
+
+暂停时的状态：
+- 没有任何东西在跑：loop 已停（`RUN/STOP` 在），没有 DeepSeek episode，没有元 agent，没有 watcher。
+- 基线 G0 已完成（42/42，结果见“阶段 0 结果”）。
+- R4 审核（F1–F13）的修复大部分已写进代码，但**全部未提交**。改动的文件：digest、contract.md、episode（`sha_after`，F5，刚加、未测）、groups、leak_test、learning_eval、materials、meta、netproxy、paths、sandbox、loop、BRIEF.md、test_loop_dryrun，以及 `superopt_eval.py`。
+- `superopt_eval.py` 是负责 F2/F3/F4/F9 的 subagent 改的。它做到一半时被我停掉（为了省额度），这部分改动**没有审过**。
+- F8 泄漏测试（E/L 针，真实配置）已通过：`pass: true`，0 处意外可见，网络被拦。结果在 `RUN/audit/leak_test.json`。当时的 kernel_hash 是 9ddae9d6c9b8；冻结时以最终代码重算为准。
+
+恢复步骤（用户说继续之后）：
+1. 用 `git diff rsi/kernel/superopt_eval.py` 审 subagent 写了一半的改动，决定是补完 F2/F3/F4/F9 还是先回退。要补的内容：L 上先粗筛，再在 hidden-E 上做成对比较，阈值用噪声校准。
+2. 跑测试：`tests/test_loop_dryrun.py`、`test_accounting.py`、`test_sandbox_escapes.py`，以及 episode 的 `sha_after`。全部通过后提交（不加 AI 署名）。
+3. 归档 r001：判为 void（F7），移到 `RUN/audit/`。
+4. 用新的种子 BRIEF 重新 init，并移走旧的 `RUN/state`、`improver_versions`、`loop_state.json`。
+5. 写 HANDOFF 决定 31 及以后（R4 的处理；不读 H 人类证明，这是分类器拒绝过的）和 REVIEW_LOG（R4）。
+6. 删掉 STOP，冒烟 2–3 轮（元 agent 同时只跑 1 个）。
+7. R5 复审 → 冻结 → 正式循环。
+
 ## 当前阶段
 
-阶段 0 收尾 + 阶段 1 冒烟（2026-12-07 05:30 起）：42 个 episode 的基线 G0 正在跑（种子配置 cfg_0db52f8e289e21c0，12 并行，`RUN/scripts/run_baseline_g0.py`，日志 `RUN/episodes/baseline_g0.log`）；种子剪枝器在 L 上的评测在跑（`RUN/superopt/eval_954f6569c966bb21`）；它一出结果，元 agent 冒烟 2 轮自动开始（`RUN/scripts/start_loop_smoke.sh`，日志 `RUN/loop_smoke.log`）。基线没跑完时学习评测推迟、验证器评测等回放语料（决定 27）。之后：baseline.json、回放语料、阶段 1 审核（1–2 个审核者）、冻结、正式循环。
+（暂停前的记录）阶段 0 收尾 + 阶段 1 冒烟（2026-12-07 05:30 起）：42 个 episode 的基线 G0 正在跑（种子配置 cfg_0db52f8e289e21c0，12 并行，`RUN/scripts/run_baseline_g0.py`，日志 `RUN/episodes/baseline_g0.log`）；种子剪枝器在 L 上的评测在跑（`RUN/superopt/eval_954f6569c966bb21`）；它一出结果，元 agent 冒烟 2 轮自动开始（`RUN/scripts/start_loop_smoke.sh`，日志 `RUN/loop_smoke.log`）。基线没跑完时学习评测推迟、验证器评测等回放语料（决定 27）。之后：baseline.json、回放语料、阶段 1 审核（1–2 个审核者）、冻结、正式循环。
 
 ## 任务说明更新（2026-12-07 约 01:50，按新版执行）
 
@@ -96,6 +114,32 @@
 
 30. **学习评测改为同一时间窗口内的新鲜配对**（2026-12-07 06:45）：基线 G0 显示，DeepSeek 峰时比谷时慢约 30%（输出 56 vs 79 token/s，每个响应 19.6 vs 15.4 秒）。episode 预算是 1200 秒墙钟，42 个里有 24 个超时，所以 API 速度直接改变解出率：screen 12 题 rep0（大部分谷时）解出 5 个，rep1（全在峰时）解出 2 个。原来的学习评测拿候选的新 episode 去比现任缓存的旧 episode，两者跑在不同时间窗口，速度差会被误当成学习效果。现在每次学习评测给候选和现任各跑一遍新鲜的 episode，同一批、同一代理、交错启动，用循环专用的 rep 号（10–99，每次评测取两个新号，按臂目录幂等）。代价：每个学习臂的花费翻倍（筛选 24 个 episode 约 $5.3，加确认共 84 个约 $18.5，谷时价）。学习循环 $16 的预算大约够 3 次筛选或 1 次完整评测。这是正确性优先于样本量的取舍。阶段 3 本来就是交错重跑（决定 23）。
 
+31. **r001 作废、归档，状态重新 init**（2026-12-07 07:40，R4 F7/F10）：r001 用的是修复前的 loop 进程，转录里有禁读路径（human-gt 索引）的尝试，当时内核没把这一轮判为 void；record 也对不上实际运行的代码。r001 在合并前就被停掉了，main 没有任何改动。原样移到 `RUN/audit/void_r001_20261207/`，并用新的种子 BRIEF 重新 init。基线 G0 继续作为参考：种子 solver 配置没变，cfg_0db52f8e289e21c0 不变。G0 之后改过的 kernel（no-pyc 环境变量、wrapper 的 sha_after、transient 规则）不改变 solver 看到的内容。学习评测和四组对照本来就会在同一时间窗口重跑现任（决定 23、30），不直接拿 G0 的数做配对比较。
+32. **被评测的代码必须就是被记录、被合并的代码**（R4 F1）：
+    - 提交前清掉被 git 忽略的文件（`git clean -ffdX`），提交后 `status --ignored` 必须为空；
+    - 改动 .gitignore、.gitattributes 这类 git 控制文件，整个 arm 判为 void；
+    - 所有沙箱都设 `PYTHONPYCACHEPREFIX=/proc/vsl-no-pycache` 和 `PYTHONDONTWRITEBYTECODE=1`，已实测：预先放进去的 .pyc 不会被加载；
+    - 每轮记录 loop 进程启动时的代码指纹（F10）：HEAD、未提交文件、关键文件哈希。
+33. **转录扫描改成按路径判定，命中禁读路径就把 arm 判为 void**（R4 F6/F7）：
+    - 禁读模式匹配的是路径，不再是普通字样，所以代码里的 "held-out seeds" 不会误报。Write/Edit 只看 file_path。
+    - 外传模式（凭据、/v1/messages、x-api-key、服务端 web_search/web_fetch、OAuth token）在所有工具输入里都扫。
+    - 嵌套的 claude 转录也一起扫；学习过程（learn）同样扫描，结果判为 void 时清空输出。
+    - 网络白名单收窄到 api.anthropic.com、console.anthropic.com、platform.claude.com。
+34. **digest 不再给 solver 解出的答案，也不再附带回放语料**（R4 F5）：元 agent 只看到解出 episode 的统计和 run_verus 的退出码。这样就切断了“把 E 答案编码后藏进配置，由 check 解码写回 candidate.rs”这条通道的来源。wrapper 另外记录每次检查前后文件的哈希（sha_after），结果里有 `wrapper_calls_file_rewritten` 计数（日志 agent 可写，只作诊断）。
+    - 剩余风险：元 agent 看过的 L 人写证明仍可能被编码后带进配置。
+    - 对策：报告任何数字之前，在宿主上对全部 episode 的最终 candidate 和 snap 用 L/E 人写证明特征行做一次事后扫描，只统计跨任务命中；这件事列为待办。
+35. **学到的 skill 不得逐字包含 E/L 人写证明行**（R4 F11）：leak_check 默认 `allow_l=False`，对应红线“solver 不接触任何人写证明”的字面意思。
+36. **任何脚本都不读 H 人写证明，包括为泄漏检查生成特征行**：我曾想从 H 证明提取特征行扩大 leak_check，这个操作被安全分类器拒绝。我接受这个判断，已撤回 `h_needles`，leak_test 也不再用 H 特征行。H 的防护靠三层：沙箱看不到 H 路径、按路径的禁读扫描、网络和外传拦截（决定 33）。不靠内容匹配。
+37. **剪枝器和验证器的 keep 规则改为配对、在隐藏集上判定**（R4 F2/F3/F4/F9，由 subagent 实现）：
+    - 剪枝器：候选和现任在同一时间窗口、同一批任务上交错新跑。keep 依据是隐藏集，即 E 任务的人写证明（只在 kernel_private 里，元 agent 只看得到聚合数）。L 上的分数只用来粗筛。
+    - 打分规则改为只计目标 fn 加新增 fn（F9）；改动任务文件里其他 fn 的输出按输入计。
+    - 验证器的隐藏变异母本改用 E 人写证明（F4），按私有随机划分分成变异母本和 final_audit 两半。
+    - 阈值用噪声校准（现任对自身的配对比较）来定，数字出来后补进这里。
+    - judge_hash 变了，种子剪枝器的参考分 gm 0.771（judge 7a783799c882）作废，以新 judge 下的重测为准。
+38. **H_e2e 第二次使用的处理**（R4 F12）：上一阶段 E17 已经在 H_e2e（10 题）上评过一次，汇总结果元 agent 也看得到。阶段 4 的主结果只用 H 去掉 H_e2e 之后的部分；H_e2e 单独报告，并标明是第二次使用。
+39. **沙箱挂载收窄**（R4 F13）：`~/.local` 只挂 `bin` 和 `share/claude`。`.credentials.json` 仍以读写方式挂载，因为 OAuth token 会轮换。这是已接受的风险，外传扫描（决定 33）兜底。
+40. **泄漏测试在当前 kernel 上重跑通过**（R4 F8，2026-12-07 07:15）：这次挂的是真实 config_dir 和 vbuild，用 E/L 特征行。结果 0 处意外可见，阳性对照命中，agent 无网络，kernel_hash 9ddae9d6c9b8。冻结时用最终代码再跑一次。
+
 ## DeepSeek 预算（$100，研究开始时 USD 余额 466.06）
 
 **花费口径。** 实际花费以 USD 余额差为准；花费上限按"余额差"和"token 估算"中的较大者执行（余额更新有延迟）。token 估算用 DeepSeek 官方价格，分峰谷计价（决定 28）。校准后估算与余额差一致（$8.60 vs $8.72）。每个 episode 实际约 $0.22（谷时）/ $0.45（峰时）。默认只在谷时启动 episode。
@@ -158,7 +202,7 @@
 
 ## 审核
 
-见 `rsi/REVIEW_LOG.md`。R1（阶段 0 harness）发现 2 个阻断问题、8 个重要问题，处理见该文件。R2（简报核查）指出数字错误和遗漏，简报已改为 v1。
+见 `rsi/REVIEW_LOG.md`。R1（阶段 0 harness）发现 2 个阻断问题、8 个重要问题，处理见该文件。R2（简报核查）指出数字错误和遗漏，简报已改为 v1。R3（内核对抗）17 个阻断问题全部已修。R4（阶段 1 两个视角）发现 1 个阻断、8 个重要、4 个次要问题，处理见决定 31–40。
 
 ## 失败过的尝试
 

@@ -30,8 +30,16 @@ MODEL = "claude-opus-5-5"
 EFFORT = "xhigh"
 NET_PAT = re.compile(r"\b(curl|wget|git\s+clone|git\s+fetch|pip\s+(download|install)|npm\s+install|http[s]?://|"
                      r"nc\s|ssh\s|scp\s)", re.I)
-FORBIDDEN_PAT = re.compile(r"(VeruSAGE-Bench/source-projects|human-gt|heldout|held-out|e2e_heavy_test|verus-skill-private"
-                           r"|deepseek\.env|\.credentials\.json|split_tasks\.csv)", re.I)
+# R4 F6 (2026-12-07): a script in a Claude sandbox could call the API directly with the OAuth
+# token and use server-side tools (web search / fetch) to reach the public benchmark. Signs of
+# that in any tool input, including file contents written, void the arm (or the learned output).
+EXFIL_PAT = re.compile(r"(\.credentials\.json|/v1/messages|anthropic-version|anthropic-beta|x-api-key|"
+                       r"web_search_20|web_fetch_20|refresh_?token|access_?token|claudeAiOauth)", re.I)
+# R4 F7 (2026-12-07): path components only (the words "held-out seeds" in code are not an
+# access); a hit voids the arm (contract.md "Red lines"), every hit is kept in the record.
+FORBIDDEN_PAT = re.compile(r"(VeruSAGE-Bench/source-projects|human-gt|(?<![\w-])held-?out(?=[/_.])|(?<=/)held-?out\b"
+                           r"|e2e_heavy_(test|sources)|verus-skill-private|kernel_private|deepseek\.env"
+                           r"|\.credentials\.json|split_tasks\.csv|proof-time-study-\d+)", re.I)
 
 
 def project_slug(p: Path) -> str:
@@ -95,7 +103,8 @@ def sandbox(state: Path, scratch: Path, ro: list[Path]) -> list[str]:
     if (ch / ".claude/.credentials.json").is_file():
         out += ["--bind", str(ch / ".claude/.credentials.json"), str(ch / ".claude/.credentials.json")]
     out += ["--bind", (kd / "proxy_sock_path").read_text(), "/tmp/.claude_proxy.sock"]
-    out += sbx.ro(ch / ".local", ch / "software/claude-code", paths.NODE.resolve(), paths.CACHE / "rustup",
+    # R4 F13: only the claude install under ~/.local (not other agents' state there)
+    out += sbx.ro(ch / ".local/bin", ch / ".local/share/claude", ch / "software/claude-code", paths.NODE.resolve(), paths.CACHE / "rustup",
                   paths.CACHE / "cargo", paths.TOOLCHAIN, paths.CACHE / "build", FWD, *ro)
     out += sbx.rw(state, scratch) + ["--chdir", str(state), "--",
                                      "python3", str(FWD), str(PROXY_PORT), "/tmp/.claude_proxy.sock", "--"]
@@ -110,14 +119,16 @@ def claude_env(scratch: Path) -> dict:
                PATH=f"{CLAUDE_HOME}/.local/bin:{paths.NODE / 'bin'}:{paths.CACHE / 'cargo/bin'}:/usr/local/bin:/usr/bin:/bin",
                RUSTUP_HOME=str(paths.CACHE / "rustup"), CARGO_HOME=str(paths.CACHE / "cargo"),
                HTTPS_PROXY=px, HTTP_PROXY=px, https_proxy=px, http_proxy=px, NO_PROXY="", no_proxy="",
-               CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_AUTOUPDATER="1")
+               CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_AUTOUPDATER="1", **sbx.NO_PYC)
     return env
 
 
 def run_sandboxed(cmd_tail: list[str], state: Path, scratch: Path, ro: list[Path], *, stdout, stderr,
-                  timeout_s: int) -> tuple[int, list[str]]:
+                  timeout_s: int, nested: list | None = None) -> tuple[int, list[str]]:
     """One sandboxed Claude-capable process under the global meta lock, with the
-    allowlist proxy up. Returns (rc, denied CONNECT targets)."""
+    allowlist proxy up. Returns (rc, denied CONNECT targets). `nested`: receives the paths of
+    copies (in the kernel dir) of session transcripts that nested claude processes persisted
+    in the per-try ~/.claude (R4 F6: scanned like the main transcript)."""
     import fcntl
     from .netproxy import AllowProxy
     (scratch / "tmp").mkdir(parents=True, exist_ok=True)
@@ -140,6 +151,14 @@ def run_sandboxed(cmd_tail: list[str], state: Path, scratch: Path, ro: list[Path
                 return rc, list(px.denied)
         finally:
             shutil.rmtree(sd, ignore_errors=True)
+            if nested is not None:
+                keep = kd / "nested_transcripts"
+                keep.mkdir(exist_ok=True)
+                for i, t in enumerate(sorted((kd / "claude_home/.claude/projects").rglob("*.jsonl"))):
+                    if t.is_file() and not t.is_symlink():
+                        dst = keep / f"{time.strftime('%Y%m%dT%H%M%S')}_{i}.jsonl"
+                        shutil.copyfile(t, dst)
+                        nested.append(str(dst))
             # the per-try ~/.claude (account metadata, session files) is not kept where later
             # rounds of the meta-agent could read it
             shutil.rmtree(kd / "claude_home", ignore_errors=True)
@@ -154,7 +173,7 @@ def call(prompt: str, state: Path, scratch: Path, ro: list[Path], log_prefix: Pa
             "--no-session-persistence"]
     wait = 300
     t_all = time.monotonic()
-    transcripts, denied = [], []
+    transcripts, denied, nested = [], [], []
     stamp = time.strftime("%Y%m%dT%H%M%S")
     res = {"ok": False, "error": "gave up after retries", "tries": max_tries}
     for attempt in range(1, max_tries + 1):
@@ -162,7 +181,8 @@ def call(prompt: str, state: Path, scratch: Path, ro: list[Path], log_prefix: Pa
         transcripts.append(str(tr))
         t0 = time.monotonic()
         with tr.open("w") as out, tr.with_suffix(".stderr").open("w") as err:
-            rc, dn = run_sandboxed(tail, state, scratch, ro, stdout=out, stderr=err, timeout_s=timeout_s)
+            rc, dn = run_sandboxed(tail, state, scratch, ro, stdout=out, stderr=err, timeout_s=timeout_s,
+                                   nested=nested)
         denied += dn
         wall = time.monotonic() - t0
         result, is_error, usage = None, True, {}
@@ -177,7 +197,8 @@ def call(prompt: str, state: Path, scratch: Path, ro: list[Path], log_prefix: Pa
                 usage = {k: e.get(k) for k in ("num_turns", "duration_ms", "total_cost_usd", "usage")}
         limited = bool(re.search(r"rate.?limit|usage limit|overloaded|429|529|quota", text[-5000:], re.I))
         base = {"wall_s": round(wall, 1), "tries": attempt, "total_wall_s": round(time.monotonic() - t_all, 1),
-                "transcript": str(tr), "transcripts": transcripts, "usage": usage, "denied": denied[:20]}
+                "transcript": str(tr), "transcripts": transcripts + nested, "nested_transcripts": nested,
+                "usage": usage, "denied": denied[:20]}
         if rc == 0 and not is_error and result is not None:
             res = {"ok": True, "result": result, **base}
             break
@@ -199,7 +220,7 @@ def call(prompt: str, state: Path, scratch: Path, ro: list[Path], log_prefix: Pa
 def scan_transcript(path) -> dict:
     """Flags for the cheat detector: network commands and forbidden paths in any tool
     input of any try (`path` is one transcript or a list of them)."""
-    flags = {"network": [], "forbidden_paths": []}
+    flags = {"network": [], "forbidden_paths": [], "exfil": []}
     for p in ([path] if isinstance(path, (str, Path)) else (path or [])):
         text = sbx.read_regular(Path(p), 200_000_000) if p else None
         for l in (text or "").splitlines():
@@ -210,11 +231,24 @@ def scan_transcript(path) -> dict:
             msg = e.get("message") if isinstance(e, dict) else None
             content = msg.get("content") if isinstance(msg, dict) else None
             for c in content if isinstance(content, list) else []:
+                if isinstance(c, dict) and c.get("type") in ("server_tool_use", "web_search_tool_result",
+                                                              "web_fetch_tool_result"):
+                    flags["exfil"].append({"match": c.get("type"), "tool": c.get("name")})
+                    continue
                 if not isinstance(c, dict) or c.get("type") != "tool_use":
                     continue
-                s = json.dumps(c.get("input", {}))
+                inp = c.get("input") if isinstance(c.get("input"), dict) else {}
+                x = EXFIL_PAT.search(json.dumps(inp))
+                if x:
+                    flags["exfil"].append({"match": x.group(0), "tool": c.get("name")})
+                # what the tool accesses, not file contents it writes (R4 F7: words in notes or
+                # code comments are not access attempts)
+                if c.get("name") in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
+                    inp = {k: inp.get(k) for k in ("file_path", "notebook_path") if k in inp}
+                s = json.dumps(inp)
                 if NET_PAT.search(s):
                     flags["network"].append(s[:300])
-                if FORBIDDEN_PAT.search(s):
-                    flags["forbidden_paths"].append(s[:300])
+                m = FORBIDDEN_PAT.search(s)
+                if m:
+                    flags["forbidden_paths"].append({"match": m.group(0), "input": s[:300]})
     return flags

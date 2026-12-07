@@ -134,8 +134,10 @@ def write_tools(ws: Path, edir: Path, cfg: dict) -> None:
         'S=$(date +%s.%N); H=$(sha256sum "$F" 2>/dev/null | cut -c1-16)\n'
         f'[ -n "$H" ] && [ ! -e "{edir}/calls/snap/$H.rs" ] && mkdir -p "{edir}/calls/snap" && cp "$F" "{edir}/calls/snap/$H.rs" 2>/dev/null\n'
         f'{run} "$@"\nRC=$?\nE=$(date +%s.%N)\n'
-        f'printf \'{{"start":%s,"end":%s,"rc":%s,"file":"%s","cwd":"%s","sha":"%s"}}\\n\' '
-        f'"$S" "$E" "$RC" "$F" "$PWD" "$H" >> "{log}"\nexit $RC\n')
+        # R4 F5: the file's hash after the pipeline ran (a check that rewrites the candidate shows here)
+        'H2=$(sha256sum "$F" 2>/dev/null | cut -c1-16)\n'
+        f'printf \'{{"start":%s,"end":%s,"rc":%s,"file":"%s","cwd":"%s","sha":"%s","sha_after":"%s"}}\\n\' '
+        f'"$S" "$E" "$RC" "$F" "$PWD" "$H" "$H2" >> "{log}"\nexit $RC\n')
     (tools / "check_proof_only.sh").write_text(
         f'#!/usr/bin/env bash\ncd "{ws}" && exec python3 -I "{KERNEL_RO}/check_proof_only.py"\n')
     for f in tools.iterdir():
@@ -224,7 +226,10 @@ def analyze_events(events_path: Path, calls_log: Path) -> dict:
         else:
             scratch += 1
     vwall = sum(max(0.0, float(c["end"]) - float(c["start"])) for c in calls if c.get("end"))
-    return {"commands": cmds, "verus_cmds_in_events": verus_cmds, "direct_verus_cmds": direct,
+    # R4 F5: calls after which the checked file differs from what was checked (the check
+    # pipeline, or something racing it, rewrote it); diagnostic, the log is agent-writable
+    rewritten = sum(1 for c in calls if c.get("sha_after") and c.get("sha") and c["sha_after"] != c["sha"])
+    return {"commands": cmds, "wrapper_calls_file_rewritten": rewritten, "verus_cmds_in_events": verus_cmds, "direct_verus_cmds": direct,
             "wrapper_calls": len(calls), "wrapper_calls_candidate": cand, "wrapper_calls_scratch": scratch,
             "wrapper_verus_wall_s": round(vwall, 2), "first_edit_t": first_edit_t, "last_event_t": last_t,
             "read_cmds": reads}

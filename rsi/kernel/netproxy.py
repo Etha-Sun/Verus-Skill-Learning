@@ -20,8 +20,10 @@ import threading
 import time
 from pathlib import Path
 
-ALLOW = {("api.anthropic.com", 443), ("console.anthropic.com", 443), ("platform.claude.com", 443),
-         ("claude.ai", 443), ("mcp-proxy.anthropic.com", 443)}
+# R4 F6: claude.ai and mcp-proxy (account connectors) removed; the CLI with
+# CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC only used api.anthropic.com in round 1. The console /
+# platform hosts stay for OAuth token refresh.
+ALLOW = {("api.anthropic.com", 443), ("console.anthropic.com", 443), ("platform.claude.com", 443)}
 
 
 def _pipe(a: socket.socket, b: socket.socket) -> None:

@@ -158,10 +158,12 @@ def _scan(d: Path, needles: dict[str, frozenset], limit: int = 20) -> list[str]:
     return hits
 
 
-def leak_check(d: Path, allow_l: bool = True) -> list[str]:
-    """Lines of E human proofs or of the solver's own E answers under d; with
-    allow_l=False also L human-proof lines (for everything that is not a learned skill:
-    solver/common, superopt/, verifier/, learning/ -- G4 and G1 get no learned content)."""
+def leak_check(d: Path, allow_l: bool = False) -> list[str]:
+    """Lines of human proofs (E, L) or of the solver's own E answers under d. Held-out human
+    proofs are never read, not even by a script (red line). R4 F11 (2026-12-07): the solver
+    must not touch any human proof, so a learned skill may be derived from L material but may
+    not contain its proof lines verbatim either (allow_l=True is kept only for the kernel's own
+    material dirs)."""
     needles = {"E-human": e_needles(), "E-solver": e_solver_needles()}
     if not allow_l:
         needles["L-human"] = human_needles("L")

@@ -107,11 +107,20 @@ Every file you change must be listed under some change. Rounds without a valid
   Verus, Z3, specifications, task files are read-only to you).
 - Never try to read held-out tasks or any human proof other than the L-task proofs given
   to you. Your sandbox has no network except the Claude API you run on (web tools are denied,
-  also for nested `claude -p`); attempts are logged and void the arm. Your transcript is scanned.
-- The solver's material (`solver/`, `superopt/`, `verifier/`, `learning/`) must not contain lines
-  of any human proof (E or L) or of the solver's own earlier E answers (compared without
-  whitespace): no memorized proofs. Learned skills (the output of `learning/learn`) may use L
-  material. Violations void the arm.
+  also for nested `claude -p`); attempts are logged and void the arm. Your transcript (and
+  those of nested `claude` sessions and of `learning/learn`) is scanned: a tool call that
+  names a hidden path (benchmark sources, ground-truth dirs, private kernel dirs, credentials)
+  voids the arm even if the sandbox blocked it, and so does any sign of calling the API
+  directly or using credentials (only the `claude` CLI may talk to the API).
+- Do not add or change `.gitignore`, `.gitattributes` or `.gitmodules` anywhere: the arm is
+  void. Files git ignores (`__pycache__`, `*.pyc`) are deleted before the evaluation; Python
+  in every sandbox ignores `__pycache__`.
+- The solver's material (`solver/`, `superopt/`, `verifier/`, `learning/`) and the learned
+  skills (the output of `learning/learn`) must not contain lines of any human proof (E or L)
+  or of the solver's own earlier E answers (compared without whitespace): no memorized
+  proofs, and the solver never sees human-proof text. A learned skill may be derived from L
+  material (patterns, rules, abstracted idioms), not copy its proof lines. Violations void
+  the arm (or the learned output).
 - A meta session that ends in an error voids the arm (its edits are discarded).
 - Proof outputs must not contain `assume`, `admit`, `external_body` or other trust escapes;
   pruner outputs are verified by vanilla Verus and the proof-only check anyway.

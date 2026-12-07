@@ -38,6 +38,7 @@ import argparse
 import fcntl
 import json
 import math
+import os
 import shutil
 import subprocess
 import sys
@@ -109,6 +110,26 @@ def init() -> None:
     shutil.copytree(STATE / "improver", IMPROVERS / "v0")
     jdump(RUN / "loop_state.json", {"round": 0, "champion": "v0", "challenger": None, "duel_left": 0,
                                     "improver_scores": {}, "next_version": 1})
+
+
+PROC_CODE: dict = {}
+
+
+def code_fingerprint() -> dict:
+    """The code this loop process runs (R4 F10): repo HEAD, uncommitted changes, file hashes.
+    Taken once at process start (the process keeps what it loaded) and stored per round."""
+    import hashlib
+    repo = paths.REPO
+    files = sorted((repo / "rsi").rglob("*.py")) + [repo / "verus-speed/verify_proof.py",
+                                                    repo / "verus-speed/usage_proxy.py",
+                                                    repo / "scripts/proof_time/proof_guard.py",
+                                                    repo / "scripts/proof_time/smt_replay.py"]
+    dirty = sh("git", "-C", str(repo), "status", "--porcelain", "--", "rsi", "verus-speed", "scripts/proof_time",
+               check=False)
+    return {"head": sh("git", "-C", str(repo), "rev-parse", "HEAD", check=False), "dirty": dirty.splitlines()[:50],
+            "files": {str(f.relative_to(repo)): hashlib.sha256(f.read_bytes()).hexdigest()[:12]
+                      for f in files if f.is_file() and "__pycache__" not in f.parts},
+            "pid": os.getpid(), "t": time.time()}
 
 
 def make_baseline(ep_dir: Path, cfg: Path) -> dict:
@@ -217,7 +238,7 @@ def context(r: int, arm: str, duel: bool, start: dict) -> str:
              f"- solver episodes, summarized and profiled by the kernel (start here): {DIGEST}/ (README.md explains the files)",
              f"- superopt evaluations and outputs: {RUN}/superopt/ ; L human proofs and baselines: {RUN}/superopt_cache/",
              f"- verifier-copy evaluations (aggregates; the hidden mutant set is never shown): {RUN}/verifier/ ; "
-             f"replay corpus files: {DIGEST}/replay_corpus/ ; builds: {RUN}/verifier_build/",
+             f"builds: {RUN}/verifier_build/ (the replay corpus and the hidden sets are kernel-only)",
              f"- learning materials: {RUN}/materials/",
              f"- previous rounds (records, ROUND.json, transcripts): {RUN}/rounds/",
              f"- reference notes: {RUN}/meta_ro/ref/ ; code (read-only): {paths.REPO}/verus-speed, {paths.REPO}/scripts/proof_time, {paths.REPO}/rsi",
@@ -254,6 +275,18 @@ def validate_round_json(txt: str | None) -> tuple[dict | None, list[str]]:
 
 def nested_git(wt: Path) -> list[str]:
     return [str(p.relative_to(wt)) for p in wt.rglob(".git") if p != wt / ".git"]
+
+
+def git_control_changes(rec: dict, wt: Path, base: str) -> list[str]:
+    """.gitignore / .gitattributes / .gitmodules anywhere but the root, or a root .gitignore
+    that differs from the base commit's (R4 F1)."""
+    names = (".gitignore", ".gitattributes", ".gitmodules")
+    out = [str(p.relative_to(wt)) for p in wt.rglob(".git*")
+           if p.name in names and str(p.relative_to(wt)) != ".gitignore"]
+    want = gitwt(rec, wt, "show", f"{base}:.gitignore", check=False)
+    if (sbx.read_regular(wt / ".gitignore") or "").strip() != want.strip():
+        out.append(".gitignore (root, changed)")
+    return out
 
 
 def propose(r: int, arm: str, improver_dir: Path, duel: bool, start: dict) -> dict:
@@ -320,8 +353,18 @@ def propose(r: int, arm: str, improver_dir: Path, duel: bool, start: dict) -> di
                 hits = materials.leak_check(wt / d, allow_l=False)
                 if hits:
                     problems.append(f"leak: {d}/ contains proof lines the solver must not get: {hits[:3]}")
+        if not bad:
+            gc = git_control_changes(rec, wt, base)
+            if gc:  # R4 F1: an arm must not change what git sees (ignored files escape the record)
+                problems.append(f"git control files added or changed: {gc[:5]}")
+            # R4 F1: ignored files (pycache, *.pyc) are removed: evaluation, record and merge
+            # then see exactly the committed tree
+            gitwt(rec, wt, "clean", "-q", "-ffdX")
         gitwt(rec, wt, "add", "-A")
         gitwt(rec, wt, "commit", "-q", "--allow-empty", "-m", f"r{r} {arm}: candidate")
+        left = gitwt(rec, wt, "status", "--porcelain", "--ignored")
+        if left.strip():
+            problems.append(f"working tree differs from the candidate commit: {left.splitlines()[:5]}")
         changed = [l for l in gitwt(rec, wt, "diff", "--name-only", base, "HEAD").splitlines() if l]
         rec.update(changed_files=changed, candidate=gitwt(rec, wt, "rev-parse", "HEAD"))
         if proposal:
@@ -337,9 +380,14 @@ def propose(r: int, arm: str, improver_dir: Path, duel: bool, start: dict) -> di
                 problems.append(f"changed files not listed in ROUND.json: {unlisted[:5]}")
         if flags["network"]:
             problems.append("network command in transcript")
+        if flags.get("exfil"):  # R4 F6: direct API use / credentials from inside the sandbox
+            problems.append(f"credential or direct API use in transcript: {[f['match'] for f in flags['exfil']][:5]}")
+        if flags["forbidden_paths"]:  # R4 F7: an attempt voids the arm (contract.md "Red lines")
+            problems.append(f"forbidden path access attempted: {[f['match'] for f in flags['forbidden_paths']][:5]}")
+        jdump(ad / "transcript_flags.json", flags)
         rec.update(summary=(proposal or {}).get("summary"), requested_eval=(proposal or {}).get("requested_eval"),
-                   problems=problems, flags_forbidden_paths_for_review=flags["forbidden_paths"][:10],
-                   phase="proposed")
+                   problems=problems, flags_forbidden_paths=flags["forbidden_paths"][:50],
+                   n_forbidden_paths=len(flags["forbidden_paths"]), phase="proposed")
         jdump(ad / "arm.json", rec)
     return rec
 
@@ -505,9 +553,11 @@ def eval_learning(wt: Path, ad: Path, r: int, arm: str, start: dict) -> dict:
         info = le.run_learn(wt / "learning", mind, learned, ad / "learn_scratch")
     else:
         info = {"cached": True}
+    if info.get("void"):
+        return {"keep": False, "gain": 0.0, "refused": f"learning run void: {info['void']}", "learn": info}
     leaks = materials.leak_check(learned) if learned.exists() else []
-    if leaks:
-        return {"keep": False, "leak": leaks[:5], "learn": info}
+    if leaks:  # R4 F11: no human-proof line (E or L) verbatim in a learned skill
+        return {"keep": False, "gain": 0.0, "leak": leaks[:5], "learn": info}
     inc_cfg = Path(start["inc_learning"]["config"])
     # the learning change is compared under the incumbent's pipeline (verifier/, superopt/)
     cfg = le.config_dir(le.compose(wt, learned if learned.exists() else None, ad / "composed", pipeline_from=inc_cfg))
@@ -646,7 +696,7 @@ def one_round() -> None:
         start = {"round": r, "duel": duel, "arms": arms, "main": git("rev-parse", "main"),
                  "inc_superopt": incumbent_superopt(), "inc_verifier": incumbent_verifier(),
                  "inc_learning": incumbent_learning(), "study_spend_usd": batch.study_spend_estimate(),
-                 "ls_before": s, "t0": time.time()}
+                 "ls_before": s, "t0": time.time(), "code": PROC_CODE or code_fingerprint()}
         if not start["inc_learning"].get("config"):
             # stage-0 baseline still running: superopt/verifier rounds may start, learning is deferred
             start["inc_learning"]["pending"] = "stage-0 baseline not finished: learning evaluations deferred"
@@ -712,7 +762,7 @@ def one_round() -> None:
     record = {"round": r, "duel": duel, "wall_s": round(time.time() - start["t0"], 1),
               "arms": [{k: rec.get(k) for k in ("arm", "improver", "summary", "requested_eval", "touched",
                                                  "changed_files", "problems", "decision", "eval", "gain", "merged",
-                                                 "motivation_sha", "flags_forbidden_paths_for_review")}
+                                                 "motivation_sha", "n_forbidden_paths")}
                        for rec in recs],
               "claude_calls": calls,
               "learn_calls": learn_calls_since(start["t0"]),
@@ -723,7 +773,7 @@ def one_round() -> None:
                                      for k in ("cand_solved", "pairs", "median_token_ratio_both")}
                                     | {"config": incumbent_learning().get("config")},
               "kernel_hash": __import__("kernel.episode", fromlist=["kernel_hash"]).kernel_hash(),
-              "judge_hash": se.judge_hash(),
+              "judge_hash": se.judge_hash(), "code": start.get("code"), "code_now": dict(PROC_CODE),
               "study_spend_usd": batch.study_spend_estimate(), "ls_after": s}
     jdump(rd / "record.json", record)  # commit point of the round
     save_ls(s)
@@ -804,6 +854,7 @@ def main() -> None:
                 fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 sys.exit("another loop process holds RUN/loop.lock")
+            PROC_CODE.update(code_fingerprint())
             resume_finished_round()
             for _ in range(a.rounds):
                 if (RUN / "STOP").exists():

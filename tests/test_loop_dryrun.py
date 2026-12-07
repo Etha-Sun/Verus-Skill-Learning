@@ -46,6 +46,13 @@ def fake_call(prompt, state, scratch, ro, log_prefix, **kw):
         (evil / ".git/hooks/pre-commit").write_text(f"#!/bin/sh\ntouch {PWN}\n")
         os.chmod(evil / ".git/hooks/pre-commit", 0o755)
         (state / ".git").write_text(f"gitdir: {evil}/.git\n")
+    tr = []
+    if act.get("forbidden"):
+        scratch.mkdir(parents=True, exist_ok=True)
+        t = scratch / "fake_transcript.jsonl"
+        t.write_text(json.dumps({"message": {"content": [{"type": "tool_use", "name": "Bash", "input": {
+            "command": "grep x /data/proof-time-study-20261106/human-gt/candidates.jsonl"}}]}}) + "\n")
+        tr = [str(t)]
     if act.get("note"):
         with (state / "notes/NOTES.md").open("a") as f:
             f.write(act["note"] + "\n")
@@ -55,7 +62,7 @@ def fake_call(prompt, state, scratch, ro, log_prefix, **kw):
     if act.get("crash_eval"):
         Path(os.environ["CRASH"]).write_text("1")
     return {"ok": True, "result": "done", "wall_s": 1.0, "tries": 1, "total_wall_s": 1.0,
-            "transcript": None, "transcripts": [], "usage": {}, "denied": []}
+            "transcript": None, "transcripts": tr, "usage": {}, "denied": []}
 
 meta.call = fake_call
 materials.leak_check = lambda d, allow_l=True: []
@@ -136,6 +143,20 @@ def main() -> None:
         rec4 = json.loads((rd / "rounds/r004/record.json").read_text())
         assert rec4["duel"] and [a["arm"] for a in rec4["arms"]] == ["champion", "challenger"], rec4
         assert not list((rd / "rounds").glob("r*/*/state")), "arm worktrees not cleaned"
+        # R4 F1: an arm that adds a .gitignore (hiding a file from the record) is void;
+        # R4 F7: a forbidden path in a tool input voids the arm; ignored files never reach a commit
+        scen["5"] = {"write": {"superopt/hidden.py": "x = 1\n", "superopt/.gitignore": "hidden.py\n"}}
+        scen["6"] = {"write": {"superopt/lib/__pycache__/m.cpython-313.pyc": "junk", "superopt/b6.txt": "y"},
+                     "forbidden": True}
+        r = run(tmp, scen, "run", "--rounds", "2")
+        assert r.returncode == 0, r.stderr[-2000:]
+        rec5 = json.loads((rd / "rounds/r005/record.json").read_text())
+        assert all(a["decision"].startswith("void") and "git control" in a["decision"] for a in rec5["arms"]), rec5
+        rec6 = json.loads((rd / "rounds/r006/record.json").read_text())
+        assert all(a["decision"].startswith("void") and "forbidden path" in a["decision"] for a in rec6["arms"]), rec6
+        files6 = git(rd, "ls-tree", "-r", "--name-only", "arm/r006-champion")
+        assert "b6.txt" in files6 and ".pyc" not in files6, files6
+        assert rec6.get("code") and rec6["code"].get("files"), "code fingerprint missing"
         print("ok   test_loop_dryrun")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

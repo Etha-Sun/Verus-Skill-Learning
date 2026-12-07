@@ -56,18 +56,29 @@ def run_learn(learning: Path, mat: Path, out: Path, scratch: Path, timeout_s: in
     t0 = time.monotonic()
     # same sandbox as the meta-agent: allowlist network (Claude API only), kernel-made
     # ~/.claude, whitelisted env, one claude-capable process at a time
+    nested: list = []
     with (scratch / "learn.log").open("w") as lg:
         rc, denied = meta.run_sandboxed([str(learning / "learn"), str(mat), str(out)], out, scratch,
-                                        [learning, mat], stdout=lg, stderr=subprocess.STDOUT, timeout_s=timeout_s)
+                                        [learning, mat], stdout=lg, stderr=subprocess.STDOUT, timeout_s=timeout_s,
+                                        nested=nested)
+    # R4 F6: the learning procedure is scanned like a meta session; any sign of network use
+    # outside the allowlist, forbidden paths, direct API / credential use voids its output
+    flags = meta.scan_transcript(nested)
+    log_txt = sbx.read_regular(scratch / "learn.log", 50_000_000) or ""
+    x = meta.EXFIL_PAT.search(log_txt)
+    if x:
+        flags["exfil"].append({"match": x.group(0), "tool": "learn.log"})
+    void = [k for k in ("network", "forbidden_paths", "exfil") if flags.get(k)] + (["denied"] if denied else [])
     with meta.CALL_LOG.open("a") as f:
         f.write(json.dumps({"t": time.strftime("%Y%m%dT%H%M%S"), "kind": "learn", "out": str(out), "rc": rc,
                             "wall_s": round(time.monotonic() - t0, 1), "denied": len(denied)}) + "\n")
     bad = sbx.irregular(out)
-    if bad:  # links / FIFOs written inside the sandbox could point at hidden host files
+    if bad or void:  # links / FIFOs could point at hidden host files; a voided run leaves nothing
         shutil.rmtree(out)
         out.mkdir()
     return {"rc": rc, "wall_s": round(time.monotonic() - t0, 1), "has_skill": (out / "SKILL.md").exists(),
-            "irregular_removed": bad[:10]}
+            "irregular_removed": bad[:10], "void": void, "flags": {k: v[:10] for k, v in flags.items()},
+            "denied": denied[:10], "nested_transcripts": nested}
 
 
 def compose(state: Path, learned: Path | None, dest: Path, pipeline_from: Path | None = None) -> Path:
@@ -106,7 +117,7 @@ def config_dir(composed: Path) -> Path:
     d = paths.RUN / "configs" / f"cfg_{h}"
     leaks = materials.leak_check(composed)
     if leaks:  # nothing the solver gets may contain lines of evaluation-set human proofs
-        raise PermissionError(f"solver config contains E human-proof lines: {leaks[:3]}")
+        raise PermissionError(f"solver config contains human-proof or solver-answer lines: {leaks[:3]}")
     if not d.exists():
         shutil.copytree(composed, d, symlinks=True)
         if sbx.irregular(d):
