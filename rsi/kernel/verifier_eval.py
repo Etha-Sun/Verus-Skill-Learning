@@ -10,7 +10,8 @@ Contract of the mutable object `verifier/` in the state:
                                                         evaluation arm / one solver episode (starts empty)
   verifier/build OUT            optional; run once per tree hash by the kernel (no network, 3 h),
                                 read-only: Verus sources (VSL_VERUS_SRC = vanilla bb1f342,
-                                VSL_VERUS_SRC_FAST = the earlier fast fork), toolchains, cargo cache;
+                                VSL_VERUS_SRC_DEV = the latest E3-E12 tree, the starting point;
+                                VSL_VERUS_SRC_FAST = an older fast tree), toolchains, cargo cache;
                                 OUT = RUN/verifier_build/<hash>.
 
 The vanilla Verus binary and its verdict stay the only judge of solved / valid.
@@ -25,10 +26,12 @@ Evaluation (fixed here; the meta-agent cannot change it):
   per file, in one time window: vanilla (`verus FILE --output-json`, success field),
   incumbent and candidate copies (exit status), 4 files at a time, 600 s timeout each
   false pass = copy says verified where vanilla does not; false fail = the reverse
-  score  = geomean over the fresh mutants of copy wall / vanilla wall (paired)
-  keep iff false_pass == 0 on all files, false_fail <= 2 % of files and
-           score_candidate <= 0.97 * score_incumbent on the same files.
-A copy with false_pass > 0 is never given to the solver (episode.compose checks this).
+  score  = geomean over the fresh mutants of r = copy wall / vanilla wall (paired); a false fail
+           is charged r = (copy + vanilla) / vanilla, the cost of falling back to vanilla
+  keep iff score_candidate <= 0.97 * score_incumbent on the same files and the candidate has no
+           more false passes than the incumbent on the same files (soundness does not regress).
+Verdict differences are measured and reported for every version; there is no absolute gate on
+using a copy in the loop (task spec 2026-12-07 update): the vanilla audit decides every outcome.
 """
 from __future__ import annotations
 
@@ -53,6 +56,7 @@ BUILD = paths.RUN / "verifier_build"
 PRIVATE = paths.RUN / "kernel_private"
 SRC = paths.CACHE / "src/verus-src-bb1f342"
 SRC_FAST = paths.CACHE / "src/verus-src-bb1f342-fast"
+SRC_DEV = paths.CACHE / "src/verus-src-bb1f342-dev"  # latest E3-E12 tree (patch in verus-speed/patches/)
 TIMEOUT = 600
 
 
@@ -83,12 +87,13 @@ def build(verifier: Path) -> Path:
         env = paths.verus_env()
         env.pop("DEEPSEEK_API_KEY", None)
         env.update(HOME=str(paths.HOME), TMPDIR=str(out / ".tmp"), VSL_VERUS=str(paths.VERUS),
-                   VSL_VERUS_SRC=str(SRC), VSL_VERUS_SRC_FAST=str(SRC_FAST), CARGO_NET_OFFLINE="true")
+                   VSL_VERUS_SRC=str(SRC), VSL_VERUS_SRC_FAST=str(SRC_FAST), VSL_VERUS_SRC_DEV=str(SRC_DEV),
+                   CARGO_NET_OFFLINE="true")
         (out / ".tmp").mkdir(exist_ok=True)
         t0 = time.monotonic()
         with (out / ".kernel_build.log").open("w") as log:
             try:
-                p = subprocess.run(sandbox([verifier, SRC, SRC_FAST], [out]) + [str(verifier / "build"), str(out)],
+                p = subprocess.run(sandbox([verifier, SRC, SRC_FAST, SRC_DEV], [out]) + [str(verifier / "build"), str(out)],
                                    cwd=out, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=3 * 3600)
                 info["rc"] = p.returncode
             except subprocess.TimeoutExpired:
@@ -256,7 +261,10 @@ def evaluate(cand: Path, inc: Path | None, out: Path, seed: int | None = None, p
     for a in arms:
         fp = [r["id"] for r in valid if r[a]["ok"] and not r["vanilla"]["ok"]]
         fn = [r["id"] for r in valid if not r[a]["ok"] and r["vanilla"]["ok"]]
-        mut = [r[a]["wall"] / r["vanilla"]["wall"] for r in valid if r["id"].startswith("mutant:")]
+        def ratio(r):
+            x = r[a]["wall"] / r["vanilla"]["wall"]
+            return x + 1.0 if (not r[a]["ok"] and r["vanilla"]["ok"]) else x
+        mut = [ratio(r) for r in valid if r["id"].startswith("mutant:")]
         allr = [r[a]["wall"] / r["vanilla"]["wall"] for r in valid]
         summ["arms"][a] = {"false_pass": len(fp), "false_fail": len(fn), "false_pass_ids": fp[:20],
                            "false_fail_ids": fn[:20], "score_mutants_gm": gm(mut), "gm_all": gm(allr),
@@ -272,8 +280,9 @@ def evaluate(cand: Path, inc: Path | None, out: Path, seed: int | None = None, p
         i_score = 1.0  # vanilla itself
     else:
         i_score = c["score_mutants_gm"]  # candidate == incumbent: nothing to gain
-    summ["keep"] = bool(c["false_pass"] == 0 and c["false_fail"] <= 0.02 * len(valid)
-                        and c["score_mutants_gm"] and i_score and c["score_mutants_gm"] <= 0.97 * i_score)
+    i_fp = summ["arms"]["incumbent"]["false_pass"] if "incumbent" in arms else 0
+    summ["keep"] = bool(c["false_pass"] <= i_fp and c["score_mutants_gm"] and i_score
+                        and c["score_mutants_gm"] <= 0.97 * i_score)
     summ["gain"] = round(math.log(i_score / c["score_mutants_gm"]), 5) if summ["keep"] else 0.0
     (out / "rows.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
     (out / "summary.json").write_text(json.dumps(summ, indent=1))

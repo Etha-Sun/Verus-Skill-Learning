@@ -180,7 +180,7 @@ def run_arm(r: int, arm: str, improver_dir: Path, duel: bool) -> dict:
                   f"\n\n---\n\nRound context: read {ad / 'CONTEXT.md'} first. Your brief: improver/BRIEF.md. "
                   f"Scratch space: {scratch}. Write ROUND.json when done.")
         ro = [RUN / "episodes", RUN / "superopt", RUN / "superopt_cache", RUN / "materials", RUN / "configs",
-              RUN / "verifier", RUN / "verifier_build", ve.SRC, ve.SRC_FAST,
+              RUN / "verifier", RUN / "verifier_build", ve.SRC, ve.SRC_FAST, ve.SRC_DEV,
               RUN / "meta_ro", RUN / "BRIEF_LOG.md", paths.REPO / "verus-speed", paths.REPO / "scripts/proof_time",
               paths.REPO / "rsi", ad / "CONTEXT.md"] + [d for d in ROUNDS.glob("r*") if d.name != f"r{r:03d}"]
         res = meta.call(prompt, wt, scratch, [p for p in ro if p.exists()], ad / "meta")
@@ -266,9 +266,18 @@ def eval_superopt(wt: Path, ad: Path) -> dict:
     out = RUN / "superopt" / f"eval_{h}"
     summ = jload(out / "summary.json") or se.evaluate(wt / "superopt", tasks.splits()["L"], out, parallel=3, workers=6)
     g_inc, g_c = inc.get("geomean_ratio"), summ.get("geomean_ratio")
-    keep = bool(g_inc and g_c and g_c < g_inc * (1 - SUPEROPT_MIN_GAIN))
-    return {"keep": keep, "incumbent_gm": g_inc, "candidate_gm": g_c, "eval_dir": str(out),
-            "gain": round(math.log(g_inc / g_c), 5) if (g_inc and g_c) else 0.0,
+    w_inc, w_c = inc.get("geomean_prune_wall_s"), summ.get("geomean_prune_wall_s")
+    # better proofs (rlimit -0.5%, pipeline not more than 1.5x slower), or a faster pipeline
+    # (wall -10%) with proofs no worse (rlimit +0.2% at most)
+    cheaper = bool(g_inc and g_c and g_c < g_inc * (1 - SUPEROPT_MIN_GAIN) and (not w_inc or not w_c or w_c <= 1.5 * w_inc))
+    faster = bool(w_inc and w_c and w_c <= 0.9 * w_inc and g_inc and g_c and g_c <= g_inc * 1.002)
+    keep = cheaper or faster
+    gain = 0.0
+    if g_inc and g_c and keep:
+        gain = max(math.log(g_inc / g_c), 0.0) + (0.1 * math.log(w_inc / w_c) if faster else 0.0)
+    return {"keep": keep, "kept_as": "cheaper" if cheaper else ("faster" if faster else None),
+            "incumbent_gm": g_inc, "candidate_gm": g_c, "incumbent_prune_wall_gm": w_inc,
+            "candidate_prune_wall_gm": w_c, "eval_dir": str(out), "gain": round(gain, 5),
             "candidate_size_gm": summ.get("geomean_size_ratio"), "n_failures": summ.get("n_failures")}
 
 

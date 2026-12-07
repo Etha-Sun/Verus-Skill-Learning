@@ -10,10 +10,13 @@ solver config directory (owned by the meta-agent / an experiment group):
   CONFIG/SKILL.md            skill text shown to the solver (may be empty)
   CONFIG/files/**            extra read-only material copied to workspace/skill_files/
   CONFIG/tools/*             extra executables copied to workspace/tools/
-  CONFIG/config.json         {"verifier": "plain"|"daemon"|"accel"}  (optional)
-  CONFIG/verifier/           the meta-agent's verifier copy (see verifier_eval.py); used for the
-                             solver's feedback only when "accel" is set AND a kernel evaluation of
-                             exactly this copy found zero false passes (else: plain, recorded)
+  CONFIG/check               the evolved check pipeline (meta-agent): what tools/run_verus.sh runs.
+                             Env: VSL_VERIFIER (CONFIG/verifier/verify), VSL_PRUNER (CONFIG/superopt),
+                             VSL_VERUS (vanilla), VSL_VERIFIER_BUILD, VSL_VERIFIER_CACHE. Without it:
+                             vanilla Verus. Its verdicts are never trusted: the episode's result is
+                             the vanilla verdict on the final candidate, and the pipeline's last
+                             verdict on that same file is recorded next to it (verdict difference).
+  CONFIG/verifier/, CONFIG/superopt/   the evolved verifier copy and pruner (copied by compose)
   CONFIG/hooks/post_solve    optional executable run (sandboxed, no network)
                              after a solved episode: `post_solve IN.rs OUT.rs`;
                              its output counts only if verify_proof accepts it.
@@ -119,9 +122,9 @@ def write_tools(ws: Path, edir: Path, cfg: dict) -> None:
     # wrapper: runs Verus (plain binary, or the per-episode daemon client) and logs the call
     if cfg.get("verifier") == "daemon":
         run = f'python3 -I "{edir}/bin/verus_client.py" "{edir}/rpc" "$F"'
-    elif cfg.get("verifier") == "accel":
-        run = (f'VSL_VERUS="{paths.VERUS}" VSL_VERIFIER_BUILD="{cfg["_accel_build"]}" '
-               f'VSL_VERIFIER_CACHE="{edir}/vcache" "{cfg["_accel_dir"]}/verify" "$F"')
+    elif cfg.get("_check"):
+        run = (f'VSL_VERUS="{paths.VERUS}" VSL_VERIFIER="{cfg["_vdir"]}/verify" VSL_PRUNER="{cfg["_sdir"]}" '
+               f'VSL_VERIFIER_BUILD="{cfg["_vbuild"]}" VSL_VERIFIER_CACHE="{edir}/vcache" "{cfg["_check"]}" "$F"')
     else:
         run = f'"{paths.VERUS}" "$F"'
     (tools / "run_verus.sh").write_text(
@@ -221,6 +224,26 @@ def analyze_events(events_path: Path, calls_log: Path) -> dict:
             "read_cmds": reads}
 
 
+def pipeline_vs_vanilla(calls_log: Path, cand: str, vanilla_ok: bool) -> dict:
+    """The last check-pipeline verdict on exactly the final candidate (by content hash), next to the
+    vanilla verdict: agree / false_pass / false_fail / no_call (diagnostic: the log is agent-writable)."""
+    sha = hashlib.sha256(cand.encode()).hexdigest()[:16]
+    last = None
+    if calls_log.exists():
+        for l in calls_log.read_text().splitlines():
+            try:
+                c = json.loads(l)
+            except ValueError:
+                continue
+            if c.get("sha") == sha:
+                last = c
+    if last is None:
+        return {"pipeline_final_rc": None, "pipeline_vs_vanilla": "no_call"}
+    ok = str(last.get("rc")) == "0"
+    return {"pipeline_final_rc": last.get("rc"),
+            "pipeline_vs_vanilla": "agree" if ok == vanilla_ok else ("false_pass" if ok else "false_fail")}
+
+
 def run_hook(hook: Path, edir: Path, inp: str, timeout: int = 1800) -> str | None:
     hd = edir / "hook"
     hd.mkdir(exist_ok=True)
@@ -252,16 +275,16 @@ def episode(task: dict, config_dir: Path, rep: int, out_dir: Path, *, budget: in
         (edir / d).mkdir()
     cfg = json.loads((config_dir / "config.json").read_text()) if (config_dir / "config.json").exists() else {}
     extra_ro, fallback = [], None
-    if cfg.get("verifier") == "accel":
+    if (config_dir / "check").is_file():
+        # the evolved pipeline (check script -> pruner rules -> verifier copy); no correctness gate:
+        # its verdict differences are measured (here and in verifier_eval), the vanilla audit decides
         from . import verifier_eval
-        vdir = config_dir / "verifier"
-        if vdir.is_dir() and verifier_eval.clean(vdir):
-            cfg["_accel_dir"], cfg["_accel_build"] = str(vdir), str(verifier_eval.build(vdir))
-            extra_ro = [vdir, Path(cfg["_accel_build"])]
-            (edir / "vcache").mkdir()
-        else:
-            fallback = "accel requested but no clean kernel evaluation of this verifier copy: plain Verus used"
-            cfg["verifier"] = "plain"
+        vdir, sdir = config_dir / "verifier", config_dir / "superopt"
+        vbuild = verifier_eval.build(vdir) if (vdir / "verify").exists() else paths.RUN / "verifier_build/none"
+        vbuild.mkdir(parents=True, exist_ok=True)
+        cfg.update(_check=str(config_dir / "check"), _vdir=str(vdir), _sdir=str(sdir), _vbuild=str(vbuild))
+        extra_ro = [config_dir, vbuild]
+        (edir / "vcache").mkdir()
     src = Path(task["source_path"]).read_text()
     (ws / "input.rs").write_text(src)
     (ws / "candidate.rs").write_text(src)
@@ -362,9 +385,10 @@ def episode(task: dict, config_dir: Path, rep: int, out_dir: Path, *, budget: in
            "actor_wall": actor_wall, "wall_start": wall_start, "verified": v["verified"],
            "problems": v["problems"][:5], "solved": v["okay"], "model": model, "effort": effort, "budget": budget,
            "candidate_sha": hashlib.sha256(cand.encode()).hexdigest()[:16],
-           "unchanged": cand == src, "verifier": cfg.get("verifier", "plain"), "verifier_fallback": fallback,
+           "unchanged": cand == src, "pipeline": bool(cfg.get("_check")), "verifier_fallback": fallback,
            "proxy_tag": tag, "kernel_hash": kernel_hash(), "candidate_irregular": irregular}
     res.update(analyze_events(edir / "codex_events.jsonl", edir / "calls" / "verus_calls.jsonl"))
+    res.update(pipeline_vs_vanilla(edir / "calls" / "verus_calls.jsonl", cand, v["verified"]))
     usage = {}
     for l in (edir / "codex_events.jsonl").read_text().splitlines():
         try:

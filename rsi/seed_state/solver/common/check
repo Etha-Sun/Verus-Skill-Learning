@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# The solver's check pipeline (seed): just the verifier copy, which in the seed is vanilla Verus.
+# Run by tools/run_verus.sh as `check FILE [ARGS]`; exit 0 = the pipeline judges FILE verified.
+# Env: VSL_VERIFIER (verifier/verify), VSL_PRUNER (superopt/), VSL_VERUS (vanilla),
+#      VSL_VERIFIER_BUILD, VSL_VERIFIER_CACHE (writable, per episode).
+exec "$VSL_VERIFIER" "$@"

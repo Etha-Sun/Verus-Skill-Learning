@@ -76,7 +76,7 @@ def compose(state: Path, learned: Path | None, dest: Path) -> Path:
     if dest.exists():
         shutil.rmtree(dest)
     common = state / "solver/common"
-    for d in (common, learned, state / "verifier"):
+    for d in (common, learned, state / "verifier", state / "superopt"):
         if d is not None and sbx.irregular(d):
             raise PermissionError(f"non-regular files (symlinks, FIFOs) in {d}: {sbx.irregular(d)[:5]}")
     shutil.copytree(common, dest, symlinks=True)
@@ -86,10 +86,10 @@ def compose(state: Path, learned: Path | None, dest: Path) -> Path:
     (dest / "SKILL.md").write_text(skill or "(no skill)\n")
     if learned is not None and (learned / "files").is_dir():
         shutil.copytree(learned / "files", dest / "files", dirs_exist_ok=True)
-    cfgf = dest / "config.json"
-    if cfgf.exists() and json.loads(cfgf.read_text()).get("verifier") == "accel" and (state / "verifier").is_dir():
-        shutil.copytree(state / "verifier", dest / "verifier",
-                        ignore=shutil.ignore_patterns("__pycache__"))
+    # the evolved pipeline travels with the config: solver/common/check runs it
+    for d in ("verifier", "superopt"):
+        if (state / d).is_dir():
+            shutil.copytree(state / d, dest / d, symlinks=True, ignore=shutil.ignore_patterns("__pycache__"))
     return dest
 
 
@@ -97,6 +97,9 @@ def config_dir(composed: Path) -> Path:
     """Content-addressed copy under RUN/configs/cfg_<hash>."""
     h = tree_hash(composed)
     d = paths.RUN / "configs" / f"cfg_{h}"
+    leaks = materials.leak_check(composed)
+    if leaks:  # nothing the solver gets may contain lines of evaluation-set human proofs
+        raise PermissionError(f"solver config contains E human-proof lines: {leaks[:3]}")
     if not d.exists():
         shutil.copytree(composed, d)
     return d

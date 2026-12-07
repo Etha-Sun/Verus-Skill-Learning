@@ -248,6 +248,9 @@ def evaluate(pruner: Path, task_ids: list[str], out_dir: Path, parallel: int = 4
             "n_accepted": sum(r["accepted"] for r in rows), "n_failures": sum(bool(r["failure"]) for r in rows),
             "n_killed": sum(r["killed_at_deadline"] for r in rows),
             "prune_wall_s_total": round(sum(r["prune_wall_s"] for r in rows), 1),
+            # end-to-end time of the check pipeline (pruner incl. its own verification) per proof
+            "geomean_prune_wall_s": geomean([r["prune_wall_s"] for r in rows]),
+            "load_at_end": open("/proc/loadavg").read().split()[0],
             "per_task": {r["task_id"]: {k: r.get(k) for k in ("ratio_vs_human", "size_ratio_vs_human",
                                                                 "wall_ratio_vs_human", "accepted", "failure",
                                                                 "killed_at_deadline", "prune_wall_s")}
