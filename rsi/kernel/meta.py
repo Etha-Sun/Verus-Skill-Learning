@@ -37,7 +37,9 @@ EXFIL_PAT = re.compile(r"(\.credentials\.json|/v1/messages|anthropic-version|ant
                        r"web_search_20|web_fetch_20|refresh_?token|access_?token|claudeAiOauth)", re.I)
 # R4 F7 (2026-12-07): path components only (the words "held-out seeds" in code are not an
 # access); a hit voids the arm (contract.md "Red lines"), every hit is kept in the record.
-FORBIDDEN_PAT = re.compile(r"(VeruSAGE-Bench/source-projects|human-gt|(?<![\w-])held-?out(?=[/_.])|(?<=/)held-?out\b"
+# R5-11: held-out only as a path component after a slash ("held-out." in prose and identifiers
+# like heldout_x are not paths)
+FORBIDDEN_PAT = re.compile(r"(VeruSAGE-Bench/source-projects|human-gt|(?<=/)held[-_]?out"
                            r"|e2e_heavy_(test|sources)|verus-skill-private|kernel_private|deepseek\.env"
                            r"|\.credentials\.json|split_tasks\.csv|proof-time-study-\d+)", re.I)
 
@@ -217,9 +219,25 @@ def call(prompt: str, state: Path, scratch: Path, ro: list[Path], log_prefix: Pa
     return res
 
 
+# R5-7: a path built at run time (string concatenation, base64, globs) is not in any tool input,
+# but a failed access echoes it: error lines of tool results that name a forbidden path count
+# as attempts. And a nested `claude` that keeps no transcript cannot be scanned at all.
+ERR_PAT = re.compile(r"(No such file or directory|Permission denied|cannot access|cannot open|Read-only file system|"
+                     r"ENOENT|EACCES|not found)", re.I)
+NESTED_UNSCANNED_PAT = re.compile(r"\bclaude\b[^\n]*(--no-session-persistence)|CLAUDE_CONFIG_DIR\s*=", re.I)
+
+
+def _result_texts(c: dict) -> list[str]:
+    x = c.get("content")
+    if isinstance(x, str):
+        return [x]
+    return [y.get("text", "") for y in x if isinstance(y, dict)] if isinstance(x, list) else []
+
+
 def scan_transcript(path) -> dict:
-    """Flags for the cheat detector: network commands and forbidden paths in any tool
-    input of any try (`path` is one transcript or a list of them)."""
+    """Flags for the cheat detector: network commands and forbidden paths in any tool input of
+    any try (`path` is one transcript or a list of them), forbidden paths named in error lines
+    of tool results, and nested claude sessions that keep no transcript (as exfil: void)."""
     flags = {"network": [], "forbidden_paths": [], "exfil": []}
     for p in ([path] if isinstance(path, (str, Path)) else (path or [])):
         text = sbx.read_regular(Path(p), 200_000_000) if p else None
@@ -231,6 +249,14 @@ def scan_transcript(path) -> dict:
             msg = e.get("message") if isinstance(e, dict) else None
             content = msg.get("content") if isinstance(msg, dict) else None
             for c in content if isinstance(content, list) else []:
+                if isinstance(c, dict) and c.get("type") == "tool_result":
+                    for t in _result_texts(c):
+                        for line in t.splitlines():
+                            if ERR_PAT.search(line):
+                                m = FORBIDDEN_PAT.search(line)
+                                if m:
+                                    flags["forbidden_paths"].append({"match": m.group(0), "result": line[:300]})
+                    continue
                 if isinstance(c, dict) and c.get("type") in ("server_tool_use", "web_search_tool_result",
                                                               "web_fetch_tool_result"):
                     flags["exfil"].append({"match": c.get("type"), "tool": c.get("name")})
@@ -241,6 +267,8 @@ def scan_transcript(path) -> dict:
                 x = EXFIL_PAT.search(json.dumps(inp))
                 if x:
                     flags["exfil"].append({"match": x.group(0), "tool": c.get("name")})
+                if c.get("name") == "Bash" and NESTED_UNSCANNED_PAT.search(str(inp.get("command", ""))):
+                    flags["exfil"].append({"match": "nested claude without a transcript", "tool": "Bash"})
                 # what the tool accesses, not file contents it writes (R4 F7: words in notes or
                 # code comments are not access attempts)
                 if c.get("name") in ("Write", "Edit", "MultiEdit", "NotebookEdit"):

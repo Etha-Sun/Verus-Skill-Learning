@@ -3,8 +3,10 @@
 H (held-out, never used for tuning): the 10 e2e_heavy_test tasks, the
   fixture test-20, and the 4 heavy tasks that are also fixture tasks.
 E (solver dev set): the 30 non-held-out e2e heavy tasks. Solver episodes run
-  on E. Their human proofs are never given to the solver and never used as
-  learning material (they are only allowed for me / the meta-agent).
+  on E. Their human proofs are never given to the solver, never used as
+  learning material and never shown to the meta-agent: the kernel uses them
+  only as the hidden set of the superopt / verifier keep rules, in
+  RUN/kernel_private, and reports aggregates (R4 F3/F4).
 L (learning pool): the 24 other heavy tasks (not E, not H). Their human
   proofs are the superoptimization seeds and the learning material of
   groups 2 and 3.

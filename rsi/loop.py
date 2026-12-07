@@ -61,7 +61,7 @@ DIGEST = RUN / "digest"
 DUEL_ROUNDS = 2
 SUPEROPT_MIN_GAIN = 0.005
 SUPEROPT_SIGN_ALPHA = 0.05
-SUPEROPT_PARALLEL = 5  # tasks at a time in the paired runs (x 6 pruner workers); 64 cores, memory-gated
+SUPEROPT_PARALLEL = 5  # tasks at a time in the paired runs (x 6 pruner workers, cgroup-capped); 64 cores
 OBJECT_DIRS = {"superopt": ["superopt"], "verifier": ["verifier"], "learning": ["solver", "learning"]}
 # object dirs that must not contain L human-proof lines (only learned skills may)
 NO_L_DIRS = ("solver", "superopt", "verifier", "learning")
@@ -419,7 +419,14 @@ def evaluate_arm(r: int, arm: str, duel: bool, start: dict) -> dict:
         if ("superopt" in touched or (ev.get("verifier") or {}).get("keep")) and "superopt" not in ev:
             ev["superopt"] = eval_superopt(wt, ad, start, verifier, pruner_changed="superopt" in touched)
             jdump(ad / "eval_partial.json", ev)
-        if (ev.get("verifier") or {}).get("keep") and (ev.get("superopt") or {}).get("breaks_pruner"):
+        if ((ev.get("verifier") or {}).get("keep") and "superopt" in touched
+                and not (ev.get("superopt") or {}).get("keep") and "superopt_vcheck" not in ev):
+            # R5-2: the pruner is reverted, so main's pruner will run with the new verifier copy:
+            # check that combination (never evaluated above)
+            ev["superopt_vcheck"] = eval_superopt(wt, ad, start, verifier, pruner_changed=False, tag="_vcheck")
+            jdump(ad / "eval_partial.json", ev)
+        if (ev.get("verifier") or {}).get("keep") and any(
+                (ev.get(k) or {}).get("breaks_pruner") for k in ("superopt", "superopt_vcheck")):
             # a faster verifier copy that makes the pruner's proofs worse is not kept
             ev["verifier"].update(keep=False, reverted_because="pruner results worse with this verifier copy")
         if "learning" in touched and "learning" not in ev:
@@ -446,35 +453,41 @@ def superopt_keep_rule() -> dict | None:
     return k if k and k.get("sd_log_cost") is not None and k.get("k") else None
 
 
+SUPEROPT_WORST_KEEP = 1.10   # cheaper: no task's (confirmed) cost ratio above this
+SUPEROPT_WORST_OK = 1.05     # not worse (verifier-only check): no task above this
+
+
 def superopt_verdict(summ: dict, rule: dict) -> dict:
-    """Keep rule on a paired summary (cand vs inc, same window). se = max(observed, calibrated)
-    standard error of the mean log ratio. cheaper: mean log cost ratio < -max(log(1/(1-MIN_GAIN)),
-    k*se) and more wins than losses. faster: mean log prune-wall ratio < -max(log(1/0.9), k*se_w)
-    with cost not worse beyond noise (mean log cost ratio <= max(log 1.002, k*se)). worse: mean log
-    cost ratio > max(log 1.002, k*se) (a verifier copy that makes the pruner's proofs worse).
-    cheaper also needs the one-sided sign test of confirmed wins against confirmed losses at
-    sign_alpha (decision 42: a task counts only when both passes of the paired run agree)."""
+    """Keep rule on a paired summary (cand vs inc, same window, confirmation pass). se =
+    max(observed, calibrated) standard error of the mean log cost ratio.
+    cheaper: mean log ratio < -max(log(1/(1-MIN_GAIN)), k*se), one-sided sign test of confirmed
+      wins against confirmed losses <= sign_alpha (decision 42), and no task's ratio above
+      SUPEROPT_WORST_KEEP;
+    worse (a new verifier copy under the same pruner): point estimate above log 1.002, more
+      confirmed losses than wins, or a task above SUPEROPT_WORST_OK. Magnitude-bound on
+      purpose (R5-1: a bound in units of the observed se let 3 of 29 tasks get 1000x costlier).
+    No 'faster' keep for the pruner (R5-1, R5-8): wall time is reported, not rewarded."""
     p = summ.get("paired") or {}
     n = p.get("n_paired") or 0
-    g, gw = p.get("gm_cost_ratio_cand_over_inc"), p.get("gm_prune_wall_ratio_cand_over_inc")
-    if not n or not g or not gw:
-        return {"cheaper": False, "faster": False, "worse": False, "why": "no paired tasks"}
-    lc, lw = math.log(g), math.log(gw)
+    g = p.get("gm_cost_ratio_cand_over_inc")
+    if not n or not g:
+        return {"cheaper": False, "faster": False, "worse": True, "why": "no paired tasks"}
+    lc = math.log(g)
     se = max(p.get("se_log_cost_ratio") or 0.0, rule["sd_log_cost"] / math.sqrt(n))
-    sdw_obs = p.get("sd_log_prune_wall_ratio")
-    se_w = max((sdw_obs or 0.0) / math.sqrt(n), (rule.get("sd_log_wall") or 0.0) / math.sqrt(n))
     k = float(rule["k"])
     sp = p.get("sign_p")
+    mx = p.get("max_log_cost_ratio")
+    wins, losses = p.get("wins", 0), p.get("losses", 0)
     cheaper = (lc < -max(math.log(1 / (1 - SUPEROPT_MIN_GAIN)), k * se) and sp is not None
-               and sp <= float(rule.get("sign_alpha", SUPEROPT_SIGN_ALPHA)))
-    not_worse = lc <= max(math.log(1.002), k * se)
-    faster = lw < -max(math.log(1 / 0.9), k * se_w) and not_worse
-    return {"cheaper": bool(cheaper), "faster": bool(faster and not cheaper), "worse": not not_worse,
-            "n": n, "sign_p": sp, "log_cost": round(lc, 5), "log_wall": round(lw, 5), "se": round(se, 5), "se_wall": round(se_w, 5),
-            "k": k}
+               and sp <= float(rule.get("sign_alpha", SUPEROPT_SIGN_ALPHA))
+               and mx is not None and mx <= math.log(SUPEROPT_WORST_KEEP))
+    worse = (lc > math.log(1.002) or losses > wins or mx is None or mx > math.log(SUPEROPT_WORST_OK))
+    return {"cheaper": bool(cheaper), "faster": False, "worse": bool(worse), "n": n, "sign_p": sp,
+            "wins": wins, "losses": losses, "max_log": mx, "log_cost": round(lc, 5), "se": round(se, 5), "k": k}
 
 
-def eval_superopt(wt: Path, ad: Path, start: dict, verifier: Path, pruner_changed: bool) -> dict:
+def eval_superopt(wt: Path, ad: Path, start: dict, verifier: Path, pruner_changed: bool,
+                  tag: str = "") -> dict:
     """R4 F2/F3. Stage 1 (screen, visible): the candidate on L (cached by pruner key), against
     the incumbent's cached L score; the meta-agent sees these per-task results. Stage 2
     (decision): incumbent and candidate run fresh, back to back per task, on the hidden set (E
@@ -482,7 +495,8 @@ def eval_superopt(wt: Path, ad: Path, start: dict, verifier: Path, pruner_change
     pruner (a new verifier copy) the paired run is on L and only checks that the pruner's
     proofs are not worse with the new copy."""
     inc = start["inc_superopt"]
-    pruner = wt / "superopt"
+    # a verifier-only check (pruner unchanged, or reverted in this arm: R5-2) runs main's pruner
+    pruner = wt / "superopt" if pruner_changed else STATE / "superopt"
     out = RUN / "superopt" / f"eval_{se.pruner_key(pruner, verifier)}"
     summ = jload(out / "summary.json") or se.evaluate(pruner, verifier, tasks.splits()["L"], out,
                                                        parallel=3, workers=6)
@@ -497,7 +511,7 @@ def eval_superopt(wt: Path, ad: Path, start: dict, verifier: Path, pruner_change
     if not pruner_changed:
         if rule is None:  # cannot tell noise from harm: a new verifier copy is not kept
             return {**res, "breaks_pruner": True, "why": "superopt keep rule not calibrated"}
-        pd = ad / "paired_L_verifier"
+        pd = ad / f"paired_L_verifier{tag}"
         try:
             ps = jload(pd / "summary.json") or se.evaluate_paired(
                 STATE / "superopt", STATE / "verifier", STATE / "superopt", verifier, tasks.splits()["L"], pd,
@@ -507,10 +521,10 @@ def eval_superopt(wt: Path, ad: Path, start: dict, verifier: Path, pruner_change
         v = superopt_verdict(ps, rule)
         return {**res, "paired_L": {"dir": str(pd), "paired": ps.get("paired")}, "verdict": v,
                 "breaks_pruner": v["worse"]}
-    screen = bool(g_inc and g_c and (g_c < g_inc or (w_inc and w_c and w_c <= 0.95 * w_inc and g_c <= g_inc * 1.002)))
+    screen = bool(g_inc and g_c and g_c < g_inc)
     res["screen_L"] = screen
     if not screen:
-        return {**res, "why": "L screen: not cheaper and not faster than the incumbent"}
+        return {**res, "why": "L screen: not cheaper than the incumbent"}
     if rule is None:
         return {**res, "why": "superopt keep rule not calibrated"}
     hd = ad / "hidden_paired"
@@ -520,12 +534,12 @@ def eval_superopt(wt: Path, ad: Path, start: dict, verifier: Path, pruner_change
     except Exception as e:  # noqa: BLE001  (details stay in kernel_private)
         return {**res, "why": f"hidden paired run failed: {type(e).__name__}"}
     v = superopt_verdict(hs, rule)
-    keep = v["cheaper"] or v["faster"]
-    gain = (-v["log_cost"] if v["cheaper"] else 0.0) + (-0.1 * v["log_wall"] if v["faster"] else 0.0)
+    keep = v["cheaper"]
     return {**res, "hidden": {"dir": str(hd), "n_tasks": hs.get("n_tasks"), "paired": hs.get("paired"),
-                              "inc": hs.get("inc"), "cand": hs.get("cand")},
-            "verdict": v, "keep": keep, "kept_as": "cheaper" if v["cheaper"] else ("faster" if v["faster"] else None),
-            "gain": round(max(gain, 0.0), 5)}
+                              "inc": hs.get("inc"), "cand": hs.get("cand"), "n_hidden_eval": hs.get("n_hidden_eval"),
+                              "repeat_of_hidden_eval": hs.get("repeat_of_hidden_eval")},
+            "verdict": v, "keep": keep, "kept_as": "cheaper" if keep else None,
+            "gain": round(max(-v["log_cost"], 0.0), 5) if keep else 0.0}
 
 
 CORPUS_WAIT_S = 4 * 3600

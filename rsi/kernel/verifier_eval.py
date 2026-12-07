@@ -196,7 +196,9 @@ def run_copy(verifier: Path, bdir: Path, cache: Path, text: str, work: Path) -> 
                VSL_VERIFIER_BUILD=str(bdir), VSL_VERIFIER_CACHE=str(cache))
     t0 = time.monotonic()
     try:
-        p = subprocess.run(sandbox([verifier, bdir], [work, cache]) + [str(verifier / "verify"), "candidate.rs"],
+        # R5-8: a copy gets at most 8 cores and 16 GB (cannot slow the runs it is compared with)
+        p = subprocess.run(sbx.limits(8, 16) + sandbox([verifier, bdir], [work, cache]) +
+                           [str(verifier / "verify"), "candidate.rs"],
                            cwd=work, env=env, capture_output=True, text=True, timeout=TIMEOUT)
         rc, out = p.returncode, (p.stdout + p.stderr)[-4000:]
     except subprocess.TimeoutExpired:

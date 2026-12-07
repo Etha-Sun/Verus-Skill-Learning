@@ -86,12 +86,24 @@ def fake_paired_hidden(ip, iv, cp, cv, out, **kw):
     s = {"n_tasks": 10, "paired": {"n_paired": 10, "gm_cost_ratio_cand_over_inc": g,
                                    "gm_prune_wall_ratio_cand_over_inc": 1.0, "se_log_cost_ratio": 0.01,
                                    "sd_log_prune_wall_ratio": 0.1, "wins": 8 if g < 1 else 0, "losses": 0,
-                                   "sign_p": 1 / 256 if g < 1 else 1.0}}
+                                   "sign_p": 1 / 256 if g < 1 else 1.0, "max_log_cost_ratio": 0.0}}
     out.mkdir(parents=True, exist_ok=True)
     (out / "summary.json").write_text(json.dumps(s))
     return s
 
 loop.se.evaluate_paired_hidden = fake_paired_hidden
+
+def fake_paired_L(ip, iv, cp, cv, task_ids, out, **kw):
+    bad = (Path(cv) / "bad.txt").exists()
+    s = {"n_tasks": 12, "paired": {"n_paired": 12, "gm_cost_ratio_cand_over_inc": 1.5 if bad else 1.0,
+                                   "se_log_cost_ratio": 0.1 if bad else 0.0, "wins": 0, "losses": 5 if bad else 0,
+                                   "sign_p": 1.0, "max_log_cost_ratio": 0.405 if bad else 0.0}}
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "summary.json").write_text(json.dumps(s))
+    return s
+
+loop.se.evaluate_paired = fake_paired_L
+loop.eval_verifier = lambda wt, ad: {"keep": True, "score": 0.5, "gain": 0.1}
 loop.se.pruner_key = lambda p, v: ("better" if (p / "better.txt").exists() else "base") + "_" + str(len(list(p.rglob("*"))))
 loop.subprocess = subprocess
 sys.argv = ["loop.py"] + sys.argv[1:]
@@ -172,6 +184,16 @@ def main() -> None:
         files6 = git(rd, "ls-tree", "-r", "--name-only", "arm/r006-champion")
         assert "b6.txt" in files6 and ".pyc" not in files6, files6
         assert rec6.get("code") and rec6["code"].get("files"), "code fingerprint missing"
+        # R5-2: an arm changes pruner and verifier; the pruner is reverted, the verifier copy
+        # passes its own eval but makes main's pruner worse -> the verifier is reverted too
+        scen["7"] = {"write": {"superopt/x7.txt": "z", "verifier/bad.txt": "slow"}}
+        r = run(tmp, scen, "run", "--rounds", "1")
+        assert r.returncode == 0, r.stderr[-2000:]
+        rec7 = json.loads((rd / "rounds/r007/record.json").read_text())
+        a7 = rec7["arms"][0]
+        assert "verifier:revert" in a7["decision"] and "superopt:revert" in a7["decision"], a7["decision"]
+        assert a7["eval"]["superopt_vcheck"]["breaks_pruner"], a7["eval"]
+        assert not (rd / "state/verifier/bad.txt").exists()
         print("ok   test_loop_dryrun")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

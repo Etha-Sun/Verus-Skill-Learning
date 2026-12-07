@@ -427,6 +427,49 @@ def test_paired_confirmation_pass():
     assert "confirm" not in rows2[1]
 
 
+def test_verdict_magnitude_bounds():
+    """R5-1: a regression on 3 of 29 hidden tasks (x2) or 3 of 12 L tasks (x3, x1000) is never
+    'not worse', whatever the other tasks do; no 'faster' keep for pruners."""
+    import loop
+    rule = {"sd_log_cost": 0.0, "sd_log_wall": 0.042, "k": 2, "sign_alpha": 0.05}
+
+    def rows(n, bad, factor, wall=1.0):
+        return [{"task_id": str(i), "first": "inc", "inc": _arm(100.0, 100.0),
+                 "cand": _arm(100.0 * (factor if i < bad else 1.0), 100.0 * wall)} for i in range(n)]
+
+    for n, bad, f in ((29, 3, 2.0), (29, 3, 1000.0), (12, 3, 3.0), (12, 3, 1000.0), (29, 1, 1.06)):
+        v = loop.superopt_verdict({"paired": se.paired_stats(rows(n, bad, f, wall=0.8))}, rule)
+        assert v["worse"] and not v["cheaper"] and not v["faster"], (n, bad, f, v)
+    # a real improvement on 6 of 29 tasks (both passes agree) is kept; 4 of 29 is not (sign test)
+    def improved(k):
+        rs = rows(29, k, 0.6)
+        for r in rs[:k]:
+            r["confirm"] = {"first": "cand", "inc": _arm(100.0, 1.0), "cand": _arm(60.0, 1.0)}
+        return loop.superopt_verdict({"paired": se.paired_stats(rs)}, rule)
+    assert improved(6)["cheaper"] and not improved(4)["cheaper"], (improved(6), improved(4))
+    # one task 20% worse blocks a keep even with many wins
+    rs = rows(29, 8, 0.6)
+    rs[20]["cand"] = _arm(120.0, 1.0)
+    rs[20]["confirm"] = {"first": "cand", "inc": _arm(100.0, 1.0), "cand": _arm(120.0, 1.0)}
+    for r in rs[:8]:
+        r["confirm"] = {"first": "cand", "inc": _arm(100.0, 1.0), "cand": _arm(60.0, 1.0)}
+    assert not loop.superopt_verdict({"paired": se.paired_stats(rs)}, rule)["cheaper"]
+
+
+def test_broadcast_use_and_compute_rules():
+    """R5-10: a module-level `broadcast use` change is a neighbour change; R5-13: a new
+    by(compute)/integer_ring in an output is rejected (its work is outside the SMT rlimit)."""
+    bc = NB_IN.replace("verus! {\n", "verus! {\nbroadcast use vstd::seq_lib::group_seq_properties;\n", 1)
+    assert se.neighbour_changes(bc, NB_IN, NB_ORIG, "target"), "module-level broadcast use not caught"
+    inner = NB_IN.replace("    lemma_nb(x);\n", "    lemma_nb(x);\n    broadcast use vstd::seq_lib::group_seq_properties;\n")
+    assert se.neighbour_changes(inner, NB_IN, NB_ORIG, "target") == []
+    comp = NB_IN.replace("    assert(sp(x) == x + 1);\n", "    assert(sp(x) == x + 1) by (compute);\n")
+    with patched(se, fresh_cost=lambda t, o, g: {"rlimit": 1.0, "rlimit_file": 1.0}, vanilla_wall=lambda t: 1.0), \
+            patched(se.vp, verify_proof=lambda o, c: {"okay": True, "problems": []}):
+        r = se.judge(NB_ORIG, "target", NB_IN, comp, input_rlimit=2.0)
+    assert r["rule_rejected"] and not r["accepted"] and "compute" in r["problems"][0], r
+
+
 def test_paired_stats_aggregation():
     rows = [{"task_id": "a", "first": "inc", "inc": _arm(80.0, 100.0), "cand": _arm(40.0, 50.0)},
             {"task_id": "b", "first": "cand", "inc": _arm(50.0, 200.0), "cand": _arm(100.0, 200.0, acc=False, killed=True)},
@@ -498,6 +541,12 @@ def test_hidden_paired_eval_shows_aggregates_only():
                      vanilla_wall=lambda text: 3.0, run_pruner=run, wait_mem=lambda w: None), \
                 patched(se.vp, verify_proof=lambda o, c: {"okay": "BADTASK" not in c, "problems": []}):
             summ = se.evaluate_paired_hidden(inc, None, cand, None, out, parallel=3, workers=1, deadline_s=5)
+            # R5-3: the same trees under the same judge: the recorded result, no fresh draw
+            n_calls = len(calls)
+            again = se.evaluate_paired_hidden(inc, None, cand, None, out, parallel=3, workers=1, deadline_s=5)
+            assert again["repeat_of_hidden_eval"] == 1 and len(calls) == n_calls and summ["n_hidden_eval"] == 1
+            (out / "summary.json").write_text(json.dumps(summ, indent=1))
+            (cand / "extra.txt").write_text("other tree\n")  # the error case below must not hit the ledger
             # an error is re-raised without details
             def boom(*a, **k):
                 raise KeyError(f"failure on {E[1]}")
@@ -523,8 +572,9 @@ def test_hidden_paired_eval_shows_aggregates_only():
         for t in E:
             for needle in (t, t.rsplit("__", 1)[0], t.rsplit("__", 1)[-1]):
                 assert needle not in vis, needle
-        for m in ("HUMANPROOF", "OUTMARK", "LOGTAIL", "nb_lemma", "assert("):
-            assert m not in vis, m
+        for m in ("HUMANPROOF", "OUTMARK", "LOGTAIL", "nb_lemma", "assert(", "prune_wall_s_total",
+                  "geomean_prune_wall_s"):
+            assert m not in vis, m  # R5-9: no absolute walls in the visible summary
         for v in nums:
             for form in (repr(v), str(round(v, 3))):
                 assert form not in vis, form

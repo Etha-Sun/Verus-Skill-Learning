@@ -42,6 +42,19 @@ def base(*, net: bool, dns: bool = False) -> list[str]:
     return out
 
 
+def limits(cpus: float, mem_gb: float) -> list[str]:
+    """R5-8: run under a transient systemd user scope with a CPU quota (cpus cores) and a memory
+    cap (no swap): a pruner or verifier copy cannot take CPU from the other arm of a paired run
+    (or from other users of the shared host) beyond its declared workers. Checked on this host
+    (2026-12-07): a 600 MB allocation under MemoryMax=200M is killed; 4 busy workers under
+    CPUQuota=100% get a quarter of the CPU each."""
+    # systemd-run finds the user manager through XDG_RUNTIME_DIR, which the clean sandbox
+    # environments lack; the sandboxed command does not get it
+    return ["env", f"XDG_RUNTIME_DIR=/run/user/{os.getuid()}", "systemd-run", "--user", "--scope", "-q",
+            "-p", f"CPUQuota={int(cpus * 100)}%", "-p", f"MemoryMax={int(mem_gb * 1024)}M", "-p", "MemorySwapMax=0",
+            "--", "env", "-u", "XDG_RUNTIME_DIR"]
+
+
 def ro(*ps: Path) -> list[str]:
     out = []
     for p in ps:

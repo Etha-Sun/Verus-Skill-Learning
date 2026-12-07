@@ -155,12 +155,18 @@ def scored_rlimit(functions: dict, text: str, orig: str, target: str) -> float:
                      if k == "<none>" or k.rsplit("::", 1)[-1] in keep))
 
 
+BROADCAST_USE = r"\bbroadcast\s+use\b[^;]*;"
+COMPUTE_PAT = r"\bby\s*\(\s*(compute|compute_only|integer_ring)\b|\binteger_ring\b"
+
+
 def _query_attrs_outside(t: str, its) -> list[str]:
-    """spinoff_prover / rlimit attributes outside fn items (on an impl, a mod, ...), in order."""
+    """spinoff_prover / rlimit attributes and `broadcast use` statements outside fn items (on an
+    impl, a mod, the module), in order. R5-10: the guard ignores `use` lines, and a module-level
+    `broadcast use` changes what every fn of the file sees."""
     m = mask(t)
     spans = [(it[4], it[5]) for it in its]
     out = []
-    for pat in (SPINOFF, RLIMIT):
+    for pat in (SPINOFF, RLIMIT, BROADCAST_USE):
         for x in re.finditer(pat, m):
             if not any(a <= x.start() < b for a, b in spans):
                 out.append((x.start(), norm(t[x.start():x.end()])))
@@ -185,7 +191,7 @@ def neighbour_changes(text: str, ref: str, orig: str, target: str) -> list[str]:
     if a != b:
         out = sorted({n for n, _ in set(a) ^ set(b)}) or ["(order of fns)"]
     if qa != qb:
-        out.append("(query attributes outside fns)")
+        out.append("(query attributes or broadcast use outside fns)")
     return out
 
 
@@ -258,8 +264,8 @@ def prune_cmd(pruner: Path, verifier: Path | None, work: Path, target: str, work
         env.update(VSL_FAST_VERIFY=str(verifier / "verify"), VSL_VERUS=str(paths.VERUS), VSL_VERIFIER_BUILD=str(b),
                    VSL_VERIFIER_CACHE=str(work / "vcache"))
         extra = [verifier, b]
-    cmd = sandbox(pruner, work, extra) + [str(pruner / "prune"), str(work / "orig.rs"), str(work / "proof.rs"),
-                                          target, str(work / "out.rs")]
+    cmd = sbx.limits(workers, 4 * workers + 2) + sandbox(pruner, work, extra) + [
+        str(pruner / "prune"), str(work / "orig.rs"), str(work / "proof.rs"), target, str(work / "out.rs")]
     return cmd, env
 
 
@@ -446,6 +452,10 @@ def judge(orig: str, target: str, proof_text: str, out: str | None, input_rlimit
             nb = neighbour_changes(out, proof_text, orig, target)
         except ValueError as e:
             nb = [f"cannot parse: {str(e)[:80]}"]
+        nc = len(re.findall(COMPUTE_PAT, mask(strip_comments(out)))) - \
+            len(re.findall(COMPUTE_PAT, mask(strip_comments(proof_text))))
+        if nc > 0:  # R5-13: work in the interpreter / Singular is outside the SMT rlimit
+            nb = nb + [f"{nc} new by(compute)/integer_ring use(s)"]
         r["rule_rejected"] = bool(nb)
         if nb:
             r["verify_proof_okay"] = None
@@ -673,6 +683,7 @@ def paired_stats(rows: list[dict], tie_rel: float = TIE_REL) -> dict:
     one-sided sign test of wins against losses."""
     lr, lw = [], []
     wins = losses = ties = noisy = 0
+    worst = None
     for row in rows:
         passes = [row] + ([row["confirm"]] if row.get("confirm") else [])
         lw.append(statistics.fmean(math.log(max(p["cand"]["prune_wall_s"], 1e-3) / max(p["inc"]["prune_wall_s"], 1e-3))
@@ -681,6 +692,7 @@ def paired_stats(rows: list[dict], tie_rel: float = TIE_REL) -> dict:
         if not xs or _ratio(row) is None:
             continue
         lr.append(statistics.fmean(math.log(x) for x in xs))
+        worst = lr[-1] if worst is None else max(worst, lr[-1])
         outs = {_outcome(x, tie_rel) for x in xs}
         o = outs.pop() if len(outs) == 1 else "noisy"
         wins += o == "win"
@@ -693,6 +705,7 @@ def paired_stats(rows: list[dict], tie_rel: float = TIE_REL) -> dict:
     return {"n_paired": n, "n_undefined": len(rows) - n,
             "gm_cost_ratio_cand_over_inc": math.exp(statistics.fmean(lr)) if n else None,
             "mean_log_cost_ratio": statistics.fmean(lr) if n else None,
+            "max_log_cost_ratio": worst,
             "sd_log_cost_ratio": sd, "se_log_cost_ratio": sd / math.sqrt(n) if sd is not None else None,
             "wins": wins, "losses": losses, "ties": ties, "noisy": noisy, "tie_rel": tie_rel,
             "sign_p": sign_p(wins, losses),
@@ -754,6 +767,55 @@ def evaluate_paired(inc_pruner: Path, inc_verifier, cand_pruner: Path, cand_veri
     return summ
 
 
+def _ledger_path() -> Path:
+    return PRIVATE / "hidden_ledger.jsonl"  # resolved at call time (tests move PRIVATE)
+_WALL_KEYS = ("geomean_prune_wall_s", "prune_wall_s_total")
+
+
+def _sig(x, d: int = 3):
+    """Floats rounded to d significant digits, recursively."""
+    if isinstance(x, float):
+        return float(f"{x:.{d}g}") if math.isfinite(x) else x
+    if isinstance(x, dict):
+        return {k: _sig(v, d) for k, v in x.items()}
+    if isinstance(x, list):
+        return [_sig(v, d) for v in x]
+    return x
+
+
+def _visible(summ: dict) -> dict:
+    """R5-9: the meta-visible form of a hidden summary. A pruner sees the hidden proofs while it
+    runs and could encode them in its timing: no absolute walls, 3 significant digits, the wall
+    ratio at 2."""
+    v = {k: x for k, x in summ.items() if k not in ("load",)}
+    for a in ARMS:
+        if isinstance(v.get(a), dict):
+            v[a] = {k: x for k, x in v[a].items() if k not in _WALL_KEYS}
+    v = _sig(v)
+    if isinstance(v.get("paired"), dict):
+        for k in ("gm_prune_wall_ratio_cand_over_inc", "sd_log_prune_wall_ratio"):
+            if isinstance(v["paired"].get(k), float):
+                v["paired"][k] = float(f"{v['paired'][k]:.2g}")
+    return v
+
+
+def _ledger_key(arms: dict) -> str:
+    return json.dumps({"judge": judge_hash(), **{a: [tree_hash(p), tree_hash(v) if v else None]
+                                                 for a, (p, v) in arms.items()}}, sort_keys=True)
+
+
+def _ledger() -> list[dict]:
+    if not _ledger_path().exists():
+        return []
+    out = []
+    for l in _ledger_path().read_text().splitlines():
+        try:
+            out.append(json.loads(l))
+        except ValueError:
+            pass
+    return out
+
+
 def hidden_tasks(parallel: int = 3) -> tuple[list[str], dict]:
     """The hidden set: the E tasks whose human baseline (kernel-private) is usable."""
     ids = list(tasks.splits()["E"])
@@ -772,10 +834,17 @@ def evaluate_paired_hidden(inc_pruner: Path, inc_verifier, cand_pruner: Path, ca
     out_dir.mkdir(parents=True, exist_ok=True)
     PRIVATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     HIDDEN_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    arms = _arms(inc_pruner, inc_verifier, cand_pruner, cand_verifier)
+    key = _ledger_key(arms)
+    prev = _ledger()
+    hit = next((x for x in prev if x.get("key") == key), None)
+    if hit:  # R5-3: the same trees under the same judge get the recorded result, not a fresh draw
+        vis = {**hit["summary"], "repeat_of_hidden_eval": hit["n"]}
+        (out_dir / "summary.json").write_text(json.dumps(vis, indent=1))
+        return vis
     priv = HIDDEN_ROOT / f"{out_dir.name}_{int(time.time())}_{secrets.token_hex(3)}"
     priv.mkdir(mode=0o700)
     try:
-        arms = _arms(inc_pruner, inc_verifier, cand_pruner, cand_verifier)
         load0 = loadavg()
         ok, hb = hidden_tasks(parallel)
         texts = {t: human_text(t) for t in ok}
@@ -787,13 +856,20 @@ def evaluate_paired_hidden(inc_pruner: Path, inc_verifier, cand_pruner: Path, ca
                                load0)
         summ.update(set="hidden: E tasks whose human proof the kernel accepts (kernel-private)",
                     n_candidates=len(hb), n_excluded=len(hb) - len(ok))
+        # R5-3: how many hidden evaluations this judge has run (alpha accumulates over them)
+        summ["n_hidden_eval"] = 1 + sum(1 for x in prev if x.get("judge") == judge_hash())
         full = {**summ, "out_dir": str(out_dir), "excluded": [t for t in hb if t not in ok], "rows": rows}
         (priv / "summary_full.json").write_text(json.dumps(full, indent=1))
     except Exception:  # noqa: BLE001
         (priv / "error.txt").write_text(traceback.format_exc())
         raise RuntimeError("hidden paired evaluation failed (details in kernel_private)") from None
-    (out_dir / "summary.json").write_text(json.dumps(summ, indent=1))  # the only meta-visible output
-    return summ
+    vis = _visible(summ)
+    with _flock(PRIVATE / ".hidden_ledger.lock"):
+        with _ledger_path().open("a") as f:
+            f.write(json.dumps({"key": key, "judge": judge_hash(), "n": summ["n_hidden_eval"], "t": time.time(),
+                                "priv": str(priv), "summary": vis}) + "\n")
+    (out_dir / "summary.json").write_text(json.dumps(vis, indent=1))  # the only meta-visible output
+    return vis
 
 
 def paired_wall(a: tuple, b: tuple, task_ids: list[str], out_dir: Path, inputs: dict | None = None,
