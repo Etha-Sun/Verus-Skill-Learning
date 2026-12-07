@@ -96,7 +96,10 @@ Every file you change must be listed under some change. Rounds without a valid
   incumbent / candidate in one time window. Kept iff the false-fail rate on files vanilla passes
   is <= 5%, there are no more false passes than the incumbent's, and the score (0.5 x time ratio
   vs vanilla on files vanilla passes + 0.5 x the same on files it fails, a false fail charged copy
-  time + vanilla time) is <= 0.97 x the incumbent's on the same files. Every version's false
+  time + vanilla time) is <= 0.90 x the incumbent's on the same files; a first-pass keep is re-run
+  on another fresh mutant set and kept only if that pass keeps too (gain = the smaller). (0.90:
+  a copy identical to the incumbent scored 0.99-1.05 of it; at 0.97 it was kept ~21% of the
+  time.) Every version's false
   passes / false fails are recorded and reported; a final latency claim is decided by a one-time
   audit on proofs you never see.
 - learning: the kernel runs `learning/learn` on the minimized materials, rejects any output

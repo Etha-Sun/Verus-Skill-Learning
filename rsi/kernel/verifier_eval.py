@@ -40,8 +40,13 @@ Evaluation (fixed here; the meta-agent cannot change it):
   score = 0.5 * sum(copy wall on pos, a false fail charged copy + vanilla wall) / sum(vanilla wall on pos)
         + 0.5 * sum(copy wall on neg) / sum(vanilla wall on neg)
   keep iff  false fails <= 5% of pos (absolute), false passes <= the incumbent's on the same files,
-            and score <= 0.97 x the incumbent's score on the same files (vanilla itself: 1.0);
-  gain = ln(incumbent score / candidate score) when kept.
+            and score <= 0.90 x the incumbent's score on the same files (vanilla itself: 1.0),
+            in the first pass and in a confirmation pass on another fresh mutant set (new seed,
+            new caches; run only when the first pass keeps);
+  gain = ln(incumbent score / candidate score) when kept, the smaller of the two passes.
+  Calibration (2026-12-07): two null runs of a copy identical to the incumbent: score ratios
+  0.993 and 1.047; bootstrap over their per-file rows: null false-keep ~21% at 0.97, ~1% at 0.93,
+  <=0.3% at 0.90 per pass. Improvements under ~10% are not detected (accepted).
 R3 (2026-12-07): the old geomean over mutants charged a false fail ~1x while a fast reject of a file
 vanilla also rejects earned ~0.001x, so an always-reject copy was kept (gain 1.6-2.5); the mutants
 were single-line deletions enumerable from visible proofs, the seed was published and the cache stayed
@@ -85,12 +90,15 @@ SRC_FAST = paths.CACHE / "src/verus-src-bb1f342-fast"
 SRC_DEV = paths.CACHE / "src/verus-src-bb1f342-dev"  # latest E3-E12 tree (patch in verus-speed/patches/)
 TIMEOUT = 600
 FN_MAX = 0.05        # max false-fail rate on the files vanilla verifies
-MARGIN = 0.97        # keep iff score <= MARGIN * incumbent score
+MARGIN = 0.90        # keep iff score <= MARGIN * incumbent score, in both passes (evaluate(); was 0.97:
+                     # null false-keep ~21%, calibration 2026-12-07, HANDOFF decision 44)
 K_HIDDEN = (2, 3, 4, 5)  # statements deleted per hidden mutant (no single deletions: enumerable)
 MIN_SITES = 8        # a source proof with fewer deletable statements is too enumerable to use
 RULE = ("score = 0.5*sum(copy wall | vanilla passes; false fail charged copy+vanilla)/sum(vanilla wall | passes) "
         "+ 0.5*sum(copy wall | vanilla fails)/sum(vanilla wall | fails), on hidden mutants only; keep iff "
-        f"false-fail rate <= {FN_MAX}, false passes <= incumbent's, score <= {MARGIN} x incumbent's score")
+        f"false-fail rate <= {FN_MAX}, false passes <= incumbent's, score <= {MARGIN} x incumbent's score; "
+        "a first-pass keep is re-run on another fresh mutant set and kept only if that pass keeps too "
+        "(gain = the smaller)")
 
 
 def tree_hash(d: Path) -> str:
@@ -521,17 +529,41 @@ def _neutral_cache(scratch: Path) -> Path:
 
 
 def evaluate(cand: Path, inc: Path | None, out: Path, seed: int | None = None, parallel: int = 3,
-             n_tasks: int = 12, per_task: int = 2) -> dict:
+             n_tasks: int = 12, per_task: int = 2, confirm: bool = True) -> dict:
     """Candidate vs incumbent (None: vanilla itself) on fresh hidden mutants of the parent half of
     the E human proofs (scored; about n_tasks * per_task files) and the replay corpus (reported).
-    Writes out/summary.json (aggregates; ids only of visible replay files); seed, mutants and
-    per-file rows go to RUN/kernel_private/verifier_eval/<out name>/."""
+    confirm: when the first pass keeps, a confirmation pass on another fresh mutant set (new seed,
+    new caches, no replay); kept iff both passes keep, gain = the smaller (calibration 2026-12-07:
+    two null runs of a copy identical to the incumbent gave score ratios 0.993 and 1.047; a
+    bootstrap over their per-file rows put the null false-keep rate at ~21% for MARGIN 0.97 and
+    <=0.3% for 0.90). Writes out/summary.json (aggregates; ids only of visible replay files);
+    seed, mutants and per-file rows go to RUN/kernel_private/verifier_eval/<out name>[__confirm]/."""
+    s1 = _evaluate_once(cand, inc, out, seed, parallel, n_tasks, per_task)
+    summ = {**s1, "pass1_keep": s1["keep"], "confirm": None}
+    if confirm and s1["keep"]:
+        s2 = _evaluate_once(cand, inc, out, None, parallel, n_tasks, per_task, priv_name=out.name + "__confirm",
+                            with_replay=False)
+        summ["confirm"] = {"keep": s2["keep"], "gain": s2["gain"], "reasons": s2["reasons"],
+                           "n_hidden": s2["n_hidden"], "n_hidden_sources": s2["n_hidden_sources"],
+                           "incumbent_score_same_files": s2["incumbent_score_same_files"],
+                           "arms": {a: {k: v.get(k) for k in ("score", "false_pass", "false_fail", "fn_rate",
+                                                               "n_pos", "n_neg")} for a, v in s2["arms"].items()}}
+        summ["keep"] = bool(s1["keep"] and s2["keep"])
+        summ["gain"] = min(s1["gain"], s2["gain"]) if summ["keep"] else 0.0
+        summ["reasons"] = s1["reasons"] + [f"confirmation pass: {r}" for r in s2["reasons"]]
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "summary.json").write_text(json.dumps(summ, indent=1))  # the only meta-visible output
+    return summ
+
+
+def _evaluate_once(cand: Path, inc: Path | None, out: Path, seed: int | None, parallel: int, n_tasks: int,
+                   per_task: int, priv_name: str | None = None, with_replay: bool = True) -> dict:
     out.mkdir(parents=True, exist_ok=True)
     if not (VDIR / "corpus_replay.json").exists():
         raise RuntimeError("replay corpus not built yet: replay_corpus([baseline episode dir]) after the baseline")
     seed = seed if seed is not None else int.from_bytes(os.urandom(8), "big")
     PRIVATE.mkdir(mode=0o700, parents=True, exist_ok=True)
-    priv = PRIVATE / "verifier_eval" / out.name
+    priv = PRIVATE / "verifier_eval" / (priv_name or out.name)
     priv.mkdir(parents=True, exist_ok=True)
     (priv / "seed.json").write_text(json.dumps({"seed": seed, "out": str(out), "time": time.time()}))
     rnd = random.Random(seed ^ 0x5EED)
@@ -542,7 +574,7 @@ def evaluate(cand: Path, inc: Path | None, out: Path, seed: int | None = None, p
         import traceback
         (priv / "error.txt").write_text(traceback.format_exc())
         raise RuntimeError("hidden mutant set failed (details in kernel_private)") from None
-    replay = [dict(f, phase="replay") for f in replay_corpus()]
+    replay = [dict(f, phase="replay") for f in replay_corpus()] if with_replay else []
     arms = {"candidate": cand}
     c_hash, i_hash = tree_hash(cand), (tree_hash(inc) if inc is not None else None)
     if inc is not None and i_hash != c_hash:
@@ -572,18 +604,19 @@ def evaluate(cand: Path, inc: Path | None, out: Path, seed: int | None = None, p
          "false_pass_ids": {a: [r["id"] for r in rows_h if r[a]["ok"] and not r["vanilla"]["ok"]
                                 and not r["vanilla"]["timeout"]] for a in arms}}, indent=1))
     (priv / "rows_replay.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows_r))
-    (out / "summary.json").write_text(json.dumps(summ, indent=1))  # the only meta-visible output
     return summ
 
 
 def clean(verifier: Path) -> bool:
-    """True iff some kernel evaluation of exactly this copy found zero false passes on both
-    the hidden and the replay set."""
+    """True iff some kernel evaluation of exactly this copy found zero false passes on the hidden
+    set (both passes when confirmed) and the replay set."""
     h = tree_hash(verifier)
     for s in VDIR.glob("eval_*/summary.json"):
         d = json.loads(s.read_text())
         c = d.get("arms", {}).get("candidate", {})
-        if d.get("candidate_hash") == h and c.get("false_pass") == 0 and (c.get("replay") or {}).get("false_pass") == 0:
+        c2 = ((d.get("confirm") or {}).get("arms") or {}).get("candidate", {})
+        if (d.get("candidate_hash") == h and c.get("false_pass") == 0 and (c.get("replay") or {}).get("false_pass") == 0
+                and c2.get("false_pass", 0) == 0):
             return True
     return False
 

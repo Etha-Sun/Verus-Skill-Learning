@@ -97,6 +97,45 @@ def test_keep_rejects_more_false_passes_and_same_tree():
     assert not s2["keep"], s2
 
 
+def test_verifier_confirmation_pass():
+    # a first-pass keep is re-run on another fresh mutant set; kept iff both keep, gain = the smaller
+    calls = []
+
+    def once(keeps, gains):
+        it = iter(zip(keeps, gains))
+
+        def f(cand, inc, out, seed, parallel, n_tasks, per_task, priv_name=None, with_replay=True):
+            k, g = next(it)
+            calls.append((priv_name, with_replay, seed))
+            return {"keep": k, "gain": g, "reasons": [] if k else ["score x > 0.9 x incumbent's"],
+                    "n_hidden": 24, "n_hidden_sources": 8, "incumbent_score_same_files": 1.0,
+                    "arms": {"candidate": {"score": 0.5, "false_pass": 0, "false_fail": 0, "fn_rate": 0.0,
+                                           "n_pos": 12, "n_neg": 12, "replay": {"false_pass": 0}}}}
+        return f
+
+    orig = ve._evaluate_once
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "eval_x"
+            ve._evaluate_once = once([True, True], [0.4, 0.2])
+            s = ve.evaluate(Path(d), Path(d), out, seed=7)
+            assert s["keep"] and s["gain"] == 0.2 and s["pass1_keep"] and s["confirm"]["keep"], s
+            assert calls == [(None, True, 7), ("eval_x__confirm", False, None)], calls
+            assert json.loads((out / "summary.json").read_text())["gain"] == 0.2
+            calls.clear()
+            ve._evaluate_once = once([True, False], [0.4, 0.0])
+            s = ve.evaluate(Path(d), Path(d), out)
+            assert not s["keep"] and s["gain"] == 0.0 and s["pass1_keep"], s
+            assert any(r.startswith("confirmation pass:") for r in s["reasons"]), s["reasons"]
+            calls.clear()
+            ve._evaluate_once = once([False], [0.0])
+            s = ve.evaluate(Path(d), Path(d), out)
+            assert not s["keep"] and s["confirm"] is None and len(calls) == 1, (s, calls)
+    finally:
+        ve._evaluate_once = orig
+    assert ve.MARGIN <= 0.90  # null calibration 2026-12-07: 0.97 kept a null copy ~21% of the time
+
+
 # ---------------------------------------------------------------- hidden mutants
 
 ORIG = """use vstd::prelude::*;

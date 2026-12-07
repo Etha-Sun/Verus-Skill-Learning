@@ -28,5 +28,7 @@ comments inserted; only aggregates are shown). The copy runs capped at 8 cores a
 score = 0.5 x (copy time / vanilla time on files vanilla passes) + 0.5 x (same on files vanilla
 fails), a false fail charged copy time + vanilla time. Kept iff the false-fail rate on files
 vanilla passes is <= 5%, there are no more false passes than the incumbent has, and the score is
-<= 0.97 x the incumbent's on the same files. A one-time audit on mutants of the other half
-decides any final latency claim.
+<= 0.90 x the incumbent's on the same files, in the first pass and again in a confirmation pass
+on another fresh mutant set (run only when the first pass keeps; gain = the smaller of the two).
+A copy identical to the incumbent scores 0.99-1.05 of it (timing noise), so gains under ~10% do
+not show. A one-time audit on mutants of the other half decides any final latency claim.
