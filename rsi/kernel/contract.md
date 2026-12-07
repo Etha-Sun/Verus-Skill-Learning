@@ -78,14 +78,20 @@ Every file you change must be listed under some change. Rounds without a valid
 - Every arm is evaluated against the incumbents of the round start; a duel's two arms run one
   after the other, and all meta-agent sessions of a round finish before any evaluation starts.
 - The kernel decides what to evaluate from the files you changed: `verifier/` -> verifier first,
-  then the incumbent pruner with the new copy (a copy that makes the pruner's proofs worse,
-  rlimit +0.2%, is not kept); `superopt/` -> superopt, evaluated with the verifier copy that main
+  then the incumbent pruner with the new copy, paired on L (a copy that makes the pruner's
+  proofs worse: mean +0.2%, more losses than wins, or any task +5%, is not kept; also when the
+  same arm's pruner change is reverted); `superopt/` -> superopt, evaluated with the verifier copy that main
   will actually have; `solver/` or `learning/` -> learning.
-- superopt: full L evaluation; kept iff the geomean rlimit ratio drops by >= 0.5% (with the
-  pipeline's geomean wall per task at most 1.5x the incumbent's), or the pipeline's geomean wall
-  per task drops by >= 10% in a paired, same-window timing against the incumbent pruner, with
-  the rlimit ratio at most 0.2% worse. Proof size counts the target fn plus every fn that the
-  task file does not have.
+- superopt: a screen on L (geomean rlimit ratio below the incumbent's), then the decision on the
+  hidden set (E human proofs; aggregates only): incumbent and candidate run fresh, back to back
+  per task, non-tied tasks once more with the other arm first (a task counts only when both
+  passes agree). Kept iff the mean log rlimit ratio < -max(log(1/0.995), 2 se), the one-sided
+  sign test of wins against losses has p <= 0.05, and no task's ratio exceeds 1.10. Pruner wall
+  time is reported, never a reason to keep. The same trees under the same judge get the recorded
+  result. rlimit counts the target fn, every fn the task file lacks and queries outside any fn;
+  an output that changes another fn of the task file, a query attribute or `broadcast use`
+  outside fns, or adds `by (compute)` / `integer_ring`, counts as its input. Pruner runs are
+  capped by cgroup (CPU = workers, memory 4 GB x workers + 2 GB).
 - verifier: replay corpus + fresh hidden mutants (only aggregates are shown to you), vanilla /
   incumbent / candidate in one time window. Kept iff the false-fail rate on files vanilla passes
   is <= 5%, there are no more false passes than the incumbent's, and the score (0.5 x time ratio

@@ -22,10 +22,11 @@ Where the copy is used:
   No correctness gate: vanilla Verus audits every episode's final proof; the verdict differences
   are recorded per episode and per version.
 
-Evaluation (kernel/verifier_eval.py): replay corpus (visible) + fresh hidden mutants of L human
-proofs (2-5 proof statements deleted, random comments inserted; only aggregates are shown).
+Evaluation (kernel/verifier_eval.py): replay corpus (visible) + fresh hidden mutants of E human
+proofs you never see (one half of a kernel-private split; 2-5 proof statements deleted, random
+comments inserted; only aggregates are shown). The copy runs capped at 8 cores and 16 GB.
 score = 0.5 x (copy time / vanilla time on files vanilla passes) + 0.5 x (same on files vanilla
 fails), a false fail charged copy time + vanilla time. Kept iff the false-fail rate on files
 vanilla passes is <= 5%, there are no more false passes than the incumbent has, and the score is
-<= 0.97 x the incumbent's on the same files. A one-time audit on E-task proof mutants you never
-see decides any final latency claim.
+<= 0.97 x the incumbent's on the same files. A one-time audit on mutants of the other half
+decides any final latency claim.
