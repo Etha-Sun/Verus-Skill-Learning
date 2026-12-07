@@ -31,7 +31,9 @@ def codex_native() -> Path:
 
 
 def verus_env() -> dict:
-    env = dict(os.environ)
+    """Environment for running Verus on untrusted input: whitelisted host variables only."""
+    keep = ("USER", "LOGNAME", "LANG", "LC_ALL", "TERM", "PATH", "HOME", "TMPDIR", "VERUS_Z3_PATH")
+    env = {k: v for k, v in os.environ.items() if k in keep}
     env.update(RUSTUP_HOME=str(CACHE / "rustup"), CARGO_HOME=str(CACHE / "cargo"))
     env["PATH"] = f"{CACHE / 'cargo/bin'}:{env.get('PATH', '')}"
     return env

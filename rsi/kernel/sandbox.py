@@ -89,3 +89,16 @@ def irregular(d: Path, skip: tuple[str, ...] = ()) -> list[str]:
             if not (stat.S_ISREG(m) or stat.S_ISDIR(m)):
                 bad.append(str(p.relative_to(d)))
     return bad
+
+
+ENV_KEEP = ("USER", "LOGNAME", "LANG", "LC_ALL", "TERM", "PATH", "RUSTUP_HOME", "CARGO_HOME", "TMPDIR", "HOME",
+            "VERUS_Z3_PATH", "VSL_REPO", "VSL_RUN", "VSL_HOME")
+
+
+def clean_env(base: dict, **extra: str) -> dict:
+    """Whitelisted environment for sandboxed and untrusted-input processes (R3: every
+    sandbox inherited the full host env, including the outer Claude session's tokens
+    and, in kernel processes, the DeepSeek key)."""
+    env = {k: v for k, v in base.items() if k in ENV_KEEP}
+    env.update(extra)
+    return env

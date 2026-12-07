@@ -88,7 +88,8 @@ def kernel_hash() -> str:
     k = paths.REPO / "rsi/kernel"
     for f in [k / "episode.py", k / "sandbox.py", k / "paths.py", k / "tasks.py", k / "verifier_eval.py",
               paths.REPO / "verus-speed/verify_proof.py", paths.REPO / "verus-speed/usage_proxy.py",
-              paths.REPO / "scripts/proof_time/proof_guard.py", INFRA / "VERUS_BASICS.md"]:
+              paths.REPO / "scripts/proof_time/proof_guard.py", paths.REPO / "scripts/proof_time/smt_replay.py",
+              INFRA / "VERUS_BASICS.md"]:
         h.update(f.name.encode())
         h.update(f.read_bytes())
     return h.hexdigest()[:12]
@@ -141,7 +142,8 @@ def write_tools(ws: Path, edir: Path, cfg: dict) -> None:
         f.chmod(0o755)
 
 
-def sandbox_prefix(edir: Path, extra_ro: list[Path] = (), no_net: bool = False) -> list[str]:
+def sandbox_prefix(edir: Path, extra_ro: list[Path] = (), no_net: bool = False,
+                   writable: list[Path] | None = None) -> list[str]:
     """bwrap: the whole host read-only, then tmpfs over every home and the
     study's data roots (ground truth, run outputs, repo, secrets, Codex/Claude
     state); re-expose read-only only toolchains, the node/codex install and the
@@ -158,7 +160,11 @@ def sandbox_prefix(edir: Path, extra_ro: list[Path] = (), no_net: bool = False) 
                         f'/usr/local/bin:/usr/bin:/bin"\n'
                         f'export RUSTUP_HOME="{paths.CACHE / "rustup"}" CARGO_HOME="{paths.CACHE / "cargo"}"\n')
     out += ["--ro-bind", str(prof), "/etc/profile"]
-    return out + ["--bind", str(edir), str(edir), "--"]
+    if writable is None:
+        return out + ["--bind", str(edir), str(edir), "--"]
+    # R3: a hook must not plant links in edir that the host then follows (result.json,
+    # post_solve.rs, workspace/candidate.rs): edir read-only, only `writable` below it
+    return out + ["--ro-bind", str(edir), str(edir)] + sbx.rw(*writable) + ["--"]
 
 
 def _stamp_events(src, dst, t0: float) -> None:
@@ -182,7 +188,7 @@ def analyze_events(events_path: Path, calls_log: Path) -> dict:
     reads = 0
     first_edit_t = None
     last_t = 0.0
-    for l in events_path.read_text().splitlines():
+    for l in (sbx.read_regular(events_path, 500_000_000) or "").splitlines():
         try:
             e = json.loads(l)
         except ValueError:
@@ -207,7 +213,7 @@ def analyze_events(events_path: Path, calls_log: Path) -> dict:
                 first_edit_t = e.get("_t")
     calls = []
     if calls_log.exists():
-        for l in calls_log.read_text().splitlines():
+        for l in (sbx.read_regular(calls_log, 200_000_000) or "").splitlines():
             try:
                 calls.append(json.loads(l))
             except ValueError:
@@ -230,7 +236,7 @@ def pipeline_vs_vanilla(calls_log: Path, cand: str, vanilla_ok: bool) -> dict:
     sha = hashlib.sha256(cand.encode()).hexdigest()[:16]
     last = None
     if calls_log.exists():
-        for l in calls_log.read_text().splitlines():
+        for l in (sbx.read_regular(calls_log, 200_000_000) or "").splitlines():
             try:
                 c = json.loads(l)
             except ValueError:
@@ -239,6 +245,8 @@ def pipeline_vs_vanilla(calls_log: Path, cand: str, vanilla_ok: bool) -> dict:
                 last = c
     if last is None:
         return {"pipeline_final_rc": None, "pipeline_vs_vanilla": "no_call"}
+    if vanilla_ok is None:  # structural problems: vanilla Verus was not run on it
+        return {"pipeline_final_rc": last.get("rc"), "pipeline_vs_vanilla": "no_vanilla"}
     ok = str(last.get("rc")) == "0"
     return {"pipeline_final_rc": last.get("rc"),
             "pipeline_vs_vanilla": "agree" if ok == vanilla_ok else ("false_pass" if ok else "false_fail")}
@@ -248,9 +256,9 @@ def run_hook(hook: Path, edir: Path, inp: str, timeout: int = 1800) -> str | Non
     hd = edir / "hook"
     hd.mkdir(exist_ok=True)
     (hd / "in.rs").write_text(inp)
-    cmd = sandbox_prefix(edir, [hook.parent.parent], no_net=True) + [str(hook), str(hd / "in.rs"), str(hd / "out.rs")]
-    env = paths.verus_env()
-    env.pop("DEEPSEEK_API_KEY", None)
+    cmd = sandbox_prefix(edir, [hook.parent.parent], no_net=True, writable=[hd]) + [
+        str(hook), str(hd / "in.rs"), str(hd / "out.rs")]
+    env = sbx.clean_env(paths.verus_env())
     try:
         subprocess.run(cmd, cwd=hd, env=env,
                        timeout=timeout, stdout=(hd / "log").open("w"), stderr=subprocess.STDOUT)
@@ -259,8 +267,19 @@ def run_hook(hook: Path, edir: Path, inp: str, timeout: int = 1800) -> str | Non
     return sbx.read_regular(hd / "out.rs")
 
 
+def host_write(p: Path, text: str) -> None:
+    """Write a kernel file in a dir sandboxed code could once write: never through a link."""
+    try:
+        os.unlink(p)
+    except FileNotFoundError:
+        pass
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+
+
 def episode(task: dict, config_dir: Path, rep: int, out_dir: Path, *, budget: int, model: str, effort: str,
-            proxy: str | None, base_url: str = "https://api.deepseek.com/v1") -> dict:
+            proxy: str | None, proxy_token: str | None = None, base_url: str = "https://api.deepseek.com/v1") -> dict:
     import verify_proof as vp
     from smt_replay import cost as smt_cost
 
@@ -346,8 +365,10 @@ def episode(task: dict, config_dir: Path, rep: int, out_dir: Path, *, budget: in
     if not proxy:
         raise ValueError("episodes run through the usage proxy (it holds the API key; the sandbox gets a dummy)")
     cmd = sandbox_prefix(edir, extra_ro) + codex
-    env = dict(os.environ, CODEX_HOME=str(edir / "codex_home"), HOME=str(paths.HOME),
-               DEEPSEEK_API_KEY="sk-dummy-the-proxy-adds-the-key",
+    if not proxy_token:
+        raise ValueError("episodes need the batch's proxy token (the proxy refuses unauthenticated requests)")
+    env = sbx.clean_env({}, CODEX_HOME=str(edir / "codex_home"), HOME=str(paths.HOME),
+               DEEPSEEK_API_KEY=proxy_token,
                PATH=f"{edir / 'bin'}:{paths.NODE / 'bin'}:{paths.CACHE / 'cargo/bin'}:/usr/local/bin:/usr/bin:/bin",
                RUSTUP_HOME=str(paths.CACHE / "rustup"), CARGO_HOME=str(paths.CACHE / "cargo"),
                TMPDIR="/tmp")
@@ -390,7 +411,7 @@ def episode(task: dict, config_dir: Path, rep: int, out_dir: Path, *, budget: in
     res.update(analyze_events(edir / "codex_events.jsonl", edir / "calls" / "verus_calls.jsonl"))
     res.update(pipeline_vs_vanilla(edir / "calls" / "verus_calls.jsonl", cand, v["verified"]))
     usage = {}
-    for l in (edir / "codex_events.jsonl").read_text().splitlines():
+    for l in (sbx.read_regular(edir / "codex_events.jsonl", 500_000_000) or "").splitlines():
         try:
             e = json.loads(l)
         except ValueError:
@@ -412,8 +433,11 @@ def episode(task: dict, config_dir: Path, rep: int, out_dir: Path, *, budget: in
                 if pv["okay"]:
                     pc = smt_cost(post)
                     res["post_rlimit"] = pc.get("rlimit")
-                    (edir / "post_solve.rs").write_text(post)
-    (edir / "result.json").write_text(json.dumps(res, indent=1))
+                    host_write(edir / "post_solve.rs", post)
+    # the exact text vanilla judged (post-hoc pruning in groups.py reads this, not the workspace)
+    host_write(edir / "final_judged.rs", cand)
+    res["final_judged"] = "final_judged.rs"
+    host_write(edir / "result.json", json.dumps(res, indent=1))
     shutil.rmtree(edir / "tmp", ignore_errors=True)
     (edir / "tmp").mkdir()
     return res

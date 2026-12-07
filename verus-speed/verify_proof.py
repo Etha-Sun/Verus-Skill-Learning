@@ -28,7 +28,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts/proof_time"))
@@ -59,7 +58,9 @@ def verify(candidate: str, timeout: int = 900, extra_args: list[str] | None = No
     d = Path(tempfile.mkdtemp(prefix="vproofv_"))
     try:
         (d / "candidate.rs").write_text(candidate)
-        env = dict(os.environ, RUSTUP_HOME=str(CACHE / "rustup"), CARGO_HOME=str(CACHE / "cargo"))
+        keep = ("USER", "LOGNAME", "LANG", "LC_ALL", "PATH", "HOME", "TMPDIR", "VERUS_Z3_PATH")
+        env = {k: v for k, v in os.environ.items() if k in keep}
+        env.update(RUSTUP_HOME=str(CACHE / "rustup"), CARGO_HOME=str(CACHE / "cargo"))
         env["PATH"] = f"{CACHE / 'cargo/bin'}:{env.get('PATH', '')}"
         try:
             p = subprocess.run([str(VERUS), "candidate.rs", "--output-json", *(extra_args or [])], cwd=d,
@@ -73,11 +74,15 @@ def verify(candidate: str, timeout: int = 900, extra_args: list[str] | None = No
 
 
 def verify_proof(original: str, candidate: str, timeout: int = 900) -> dict:
-    with ThreadPoolExecutor(2) as ex:
-        s = ex.submit(structure, original, candidate)
-        v = ex.submit(verify, candidate, timeout)
-        problems, ver = s.result(), v.result()
-    return {"okay": ver["verified"] and not problems, "verified": ver["verified"], "problems": problems}
+    """The structural check runs first: a candidate with a trust escape, `include!`,
+    `env!` or `#[path]` is never compiled on the host (R3: Verus read arbitrary host
+    files and the process environment at compile time). Verus then runs with a
+    whitelisted environment."""
+    problems = structure(original, candidate)
+    if problems:
+        return {"okay": False, "verified": None, "problems": problems}
+    ver = verify(candidate, timeout)
+    return {"okay": bool(ver["verified"]), "verified": ver["verified"], "problems": problems}
 
 
 def main() -> None:
