@@ -1,0 +1,1741 @@
+diff --git a/source/air/src/smt_process.rs b/source/air/src/smt_process.rs
+index 123c9ea0e..68008564f 100644
+--- a/source/air/src/smt_process.rs
++++ b/source/air/src/smt_process.rs
+@@ -29,13 +29,155 @@ impl SolverInfo {
+     }
+ }
+ 
+-pub struct SmtProcess {
++type Responses = Receiver<(BufReader<ChildStdout>, Vec<String>)>;
++
++/// The solver process and the two pipe threads.
++struct Pipes {
+     requests: Option<Sender<Vec<u8>>>,
+-    responses_buf_recv:
+-        Option<(BufReader<ChildStdout>, Receiver<(BufReader<ChildStdout>, Vec<String>)>)>,
++    responses_buf_recv: Option<(BufReader<ChildStdout>, Responses)>,
+     recv_requests: Sender<BufReader<ChildStdout>>,
+     child: Child,
++}
++
++pub struct SmtProcess {
++    pipes: Option<Pipes>,
++    solver: SmtSolver,
+     transcript_log: Option<Box<dyn std::io::Write>>,
++    resident: Option<Resident>,
++}
++
++/// Resident Z3 (opt-in with VERUS_RESIDENT_Z3, meant for the resident verifier):
++/// a Z3 process whose level-0 context (everything Verus sends before its first
++/// query) is identical, as a multiset of commands, to the new context is reused,
++/// and only the rest of the stream is sent. Reuse keeps the context at level 0,
++/// exactly where a fresh process would have it; the process is given back only
++/// if this use added nothing at level 0 after the context, all its scopes were
++/// popped and Z3 reported no error. Declaration order is not fixed by Verus
++/// (hash-table order), so the multiset is the identity of a context.
++struct Resident {
++    bound: bool,
++    key: (u64, u64),
++    depth: i64,
++    dirty: bool,
++}
++
++const RESIDENT_CAP: usize = 4;
++static RESIDENT_CACHE: std::sync::Mutex<Vec<((u64, u64), Pipes)>> = std::sync::Mutex::new(Vec::new());
++
++/// Top-level s-expressions of a command stream (comments and strings skipped).
++fn split_top(data: &[u8]) -> Vec<&[u8]> {
++    let mut out = Vec::new();
++    let (mut i, n) = (0, data.len());
++    while i < n {
++        let c = data[i];
++        if c == b';' {
++            while i < n && data[i] != b'\n' {
++                i += 1;
++            }
++        } else if c == b'(' {
++            let start = i;
++            let mut depth = 0i64;
++            while i < n {
++                match data[i] {
++                    b'(' => depth += 1,
++                    b')' => {
++                        depth -= 1;
++                        if depth == 0 {
++                            break;
++                        }
++                    }
++                    b'|' => {
++                        i += 1;
++                        while i < n && data[i] != b'|' {
++                            i += 1;
++                        }
++                    }
++                    b'"' => {
++                        i += 1;
++                        while i < n {
++                            if data[i] == b'"' {
++                                if i + 1 < n && data[i + 1] == b'"' {
++                                    i += 2;
++                                    continue;
++                                }
++                                break;
++                            }
++                            i += 1;
++                        }
++                    }
++                    b';' => {
++                        while i < n && data[i] != b'\n' {
++                            i += 1;
++                        }
++                        continue;
++                    }
++                    _ => {}
++                }
++                i += 1;
++            }
++            out.push(&data[start..(i + 1).min(n)]);
++            i += 1;
++        } else {
++            i += 1;
++        }
++    }
++    out
++}
++
++/// Canonical text: whitespace runs collapsed; atoms of a flat `(distinct ...)`
++/// sorted (Verus emits them in hash-table order).
++fn canon(cmd: &[u8]) -> Vec<u8> {
++    let text = String::from_utf8_lossy(cmd);
++    let words: Vec<&str> = text.split_whitespace().collect();
++    let mut s = words.join(" ");
++    if let Some(k) = s.find("(distinct ") {
++        if let Some(e) = s[k..].find(')') {
++            let inner = &s[k + 10..k + e];
++            if !inner.contains('(') {
++                let mut atoms: Vec<&str> = inner.split(' ').filter(|a| !a.is_empty()).collect();
++                atoms.sort();
++                s = format!("{}(distinct {}{}", &s[..k], atoms.join(" "), &s[k + e..]);
++            }
++        }
++    }
++    s.into_bytes()
++}
++
++fn is_context_cmd(cmd: &[u8]) -> bool {
++    !(cmd.starts_with(b"(push")
++        || cmd.starts_with(b"(pop")
++        || cmd.starts_with(b"(check-sat")
++        || cmd.starts_with(b"(get-")
++        || cmd.starts_with(b"(echo")
++        || cmd.starts_with(b"(eval")
++        || cmd.starts_with(b"(exit"))
++}
++
++fn multiset_key(cmds: &[&[u8]]) -> (u64, u64) {
++    use std::hash::{Hash, Hasher};
++    let (mut a, mut b) = (0u64, 0u64);
++    for c in cmds {
++        let cc = canon(c);
++        let mut h1 = std::collections::hash_map::DefaultHasher::new();
++        cc.hash(&mut h1);
++        let mut h2 = std::collections::hash_map::DefaultHasher::new();
++        (1u8, &cc).hash(&mut h2);
++        a = a.wrapping_add(h1.finish());
++        b = b.wrapping_add(h2.finish());
++    }
++    (a ^ (cmds.len() as u64).rotate_left(32), b)
++}
++
++fn track_depth(res: &mut Resident, cmds: &[&[u8]]) {
++    for c in cmds {
++        if c.starts_with(b"(push") {
++            res.depth += 1;
++        } else if c.starts_with(b"(pop") {
++            res.depth -= 1;
++        } else if res.depth == 0 && is_context_cmd(c) && !c.starts_with(b"(set-option :rlimit") {
++            res.dirty = true;
++        }
++    }
+ }
+ 
+ const DONE: &str = "<<DONE>>";
+@@ -99,6 +241,22 @@ fn reader_thread(
+ 
+ impl SmtProcess {
+     pub fn launch(solver: &SmtSolver, transcript_log: Option<Box<dyn std::io::Write>>) -> Self {
++        let resident = matches!(solver, SmtSolver::Z3)
++            && std::env::var_os("VERUS_RESIDENT_Z3").is_some();
++        SmtProcess {
++            // in resident mode the process is chosen at the first send
++            pipes: if resident { None } else { Some(Self::spawn(solver)) },
++            solver: solver.clone(),
++            transcript_log,
++            resident: if resident {
++                Some(Resident { bound: false, key: (0, 0), depth: 0, dirty: false })
++            } else {
++                None
++            },
++        }
++    }
++
++    fn spawn(solver: &SmtSolver) -> Pipes {
+         let solver_info = SolverInfo::new(solver);
+         let mut child = match std::process::Command::new(solver_info.executable())
+             .args(match solver {
+@@ -144,12 +302,11 @@ impl SmtProcess {
+         std::thread::spawn(move || {
+             reader_thread(recv_responses_receiver, responses_sender, solver_clone)
+         });
+-        SmtProcess {
++        Pipes {
+             requests: Some(requests_sender),
+             responses_buf_recv: Some((smt_pipe_stdout, responses_receiver)),
+             recv_requests: recv_responses_sender,
+-            child: child,
+-            transcript_log,
++            child,
+         }
+     }
+ 
+@@ -162,8 +319,46 @@ impl SmtProcess {
+         self.send_commands_async(commands).wait()
+     }
+ 
++    /// Resident mode: choose the process at the first send and drop the
++    /// context part of the stream when a process with that context is reused.
++    fn resident_filter(&mut self, commands: Vec<u8>) -> Vec<u8> {
++        let solver = self.solver.clone();
++        let Some(res) = self.resident.as_mut() else { return commands };
++        if res.bound {
++            let cmds = split_top(&commands);
++            track_depth(res, &cmds);
++            return commands;
++        }
++        res.bound = true;
++        let cmds = split_top(&commands);
++        let k = cmds.iter().position(|c| !is_context_cmd(c)).unwrap_or(cmds.len());
++        res.key = multiset_key(&cmds[..k]);
++        let cached = {
++            let mut g = RESIDENT_CACHE.lock().unwrap();
++            let pos = g.iter().position(|(key, _)| *key == res.key);
++            pos.map(|i| g.remove(i).1)
++        };
++        track_depth(res, &cmds[k..]);
++        match cached {
++            Some(p) => {
++                self.pipes = Some(p);
++                let mut rest = Vec::new();
++                for c in &cmds[k..] {
++                    rest.extend_from_slice(c);
++                    rest.push(b'\n');
++                }
++                rest
++            }
++            None => {
++                self.pipes = Some(Self::spawn(&solver));
++                commands
++            }
++        }
++    }
++
+     /// Send commands to Z3
+     pub(crate) fn send_commands_async<'a>(&'a mut self, commands: Vec<u8>) -> CommandsHandle<'a> {
++        let commands = self.resident_filter(commands);
+         // Send request to writer thread
+         if let Some(writer) = &mut self.transcript_log {
+             writeln!(writer, ";;;>>> QUERY").unwrap();
+@@ -171,19 +366,20 @@ impl SmtProcess {
+             writeln!(writer, ";;;<<<").unwrap();
+             writer.flush().unwrap();
+         }
+-        self.requests
++        let pipes = self.pipes.as_mut().expect("smt process");
++        pipes
++            .requests
+             .as_mut()
+             .unwrap()
+             .send(commands)
+             .expect("internal error: failed to send to writer thread");
+ 
+-        let (smt_pipe_stdout, receiver) = self
+-            .responses_buf_recv
+-            .take()
+-            .expect("internal error: wait on the CommandsHandle first");
++        let (smt_pipe_stdout, receiver) =
++            pipes.responses_buf_recv.take().expect("internal error: wait on the CommandsHandle first");
+ 
+         // Send read request to reader thread
+-        self.recv_requests
++        pipes
++            .recv_requests
+             .send(smt_pipe_stdout)
+             .expect("internal error: failed to send to reader thread");
+ 
+@@ -208,11 +404,21 @@ impl<'a> CommandsHandle<'a> {
+         }
+     }
+ 
++    fn note_errors(&mut self, result: &Vec<String>) {
++        if let Some(res) = self.smt_process.resident.as_mut() {
++            if result.iter().any(|l| l.starts_with("(error")) {
++                res.dirty = true;
++            }
++        }
++    }
++
+     pub fn wait(mut self) -> Vec<String> {
+         let (smt_pipe_stdout, result) =
+             self.receiver.recv().expect("internal error: Z3 reader thread failure");
+         self.log_result(&result);
+-        self.smt_process.responses_buf_recv = Some((smt_pipe_stdout, self.receiver));
++        self.note_errors(&result);
++        self.smt_process.pipes.as_mut().unwrap().responses_buf_recv =
++            Some((smt_pipe_stdout, self.receiver));
+         result
+     }
+ 
+@@ -220,7 +426,9 @@ impl<'a> CommandsHandle<'a> {
+         match self.receiver.recv_timeout(timeout) {
+             Ok((smt_pipe_stdout, result)) => {
+                 self.log_result(&result);
+-                self.smt_process.responses_buf_recv = Some((smt_pipe_stdout, self.receiver));
++                self.note_errors(&result);
++                self.smt_process.pipes.as_mut().unwrap().responses_buf_recv =
++                    Some((smt_pipe_stdout, self.receiver));
+                 Ok(result)
+             }
+             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(self),
+@@ -231,12 +439,60 @@ impl<'a> CommandsHandle<'a> {
+     }
+ }
+ 
+-impl Drop for SmtProcess {
+-    fn drop(&mut self) {
++impl Pipes {
++    fn close(mut self) {
+         // send EOF to stdin
+         std::mem::drop(self.requests.take());
+         if let Err(e) = self.child.wait() {
+             panic!("smt process exited with error: {:?}", e);
+         }
+     }
++
++    /// Pop `depth` scopes and wait for Z3 to acknowledge.
++    fn pop_to_base(&mut self, depth: i64) -> bool {
++        if depth <= 0 {
++            return true;
++        }
++        let mut cmd = Vec::new();
++        for _ in 0..depth {
++            cmd.extend_from_slice(b"(pop)\n");
++        }
++        let Some((out, recv)) = self.responses_buf_recv.take() else { return false };
++        if self.requests.as_ref().map(|r| r.send(cmd).is_err()).unwrap_or(true) {
++            return false;
++        }
++        if self.recv_requests.send(out).is_err() {
++            return false;
++        }
++        match recv.recv() {
++            Ok((out, lines)) => {
++                let ok = !lines.iter().any(|l| l.starts_with("(error"));
++                self.responses_buf_recv = Some((out, recv));
++                ok
++            }
++            Err(_) => false,
++        }
++    }
++}
++
++impl Drop for SmtProcess {
++    fn drop(&mut self) {
++        let Some(mut pipes) = self.pipes.take() else { return };
++        if let Some(res) = &self.resident {
++            if res.bound && !res.dirty && res.depth >= 0 && pipes.responses_buf_recv.is_some() {
++                if pipes.pop_to_base(res.depth) {
++                    let evicted = {
++                        let mut g = RESIDENT_CACHE.lock().unwrap();
++                        g.push((res.key, pipes));
++                        if g.len() > RESIDENT_CAP { Some(g.remove(0).1) } else { None }
++                    };
++                    if let Some(old) = evicted {
++                        std::thread::spawn(move || old.close());
++                    }
++                    return;
++                }
++            }
++        }
++        pipes.close();
++    }
+ }
+diff --git a/source/rust_verify/src/driver.rs b/source/rust_verify/src/driver.rs
+index 2d46d5a4f..dbb2e6b8a 100644
+--- a/source/rust_verify/src/driver.rs
++++ b/source/rust_verify/src/driver.rs
+@@ -116,6 +116,68 @@ pub struct Stats {
+     pub time_compile: Duration,
+ }
+ 
++pub const ERASE_COMPILE_ARG: &str = "--internal-erase-compile";
++
++/// Child side of the speculative erase-macro compile (VERUS_OVERLAP_ERASE).
++pub fn erase_compile_child(rustc_args: Vec<String>) -> bool {
++    run_with_erase_macro_compile(rustc_args, false, Vstd::Imported).is_ok()
++}
++
++unsafe extern "C" {
++    fn kill(pid: i32, sig: i32) -> i32;
++}
++
++/// The erase-macro compile (borrow check of the erased program) is a separate
++/// rustc run that does not depend on verification; it is only *used* when
++/// verification succeeds. With VERUS_OVERLAP_ERASE it is started as a child
++/// process before verification and its captured output and status are replayed
++/// at the point where the sequential run would have happened, or the child is
++/// killed when that point is never reached.
++struct SpeculativeErase {
++    pid: i32,
++    handle: std::thread::JoinHandle<std::io::Result<std::process::Output>>,
++}
++
++impl SpeculativeErase {
++    fn start(rustc_args: &[String]) -> Option<Self> {
++        use std::io::IsTerminal;
++        let mut args: Vec<String> = rustc_args.to_vec();
++        if std::io::stderr().is_terminal() && !args.iter().any(|a| a.starts_with("--color")) {
++            args.push("--color=always".to_string());
++        }
++        let child = std::process::Command::new(std::env::current_exe().ok()?)
++            .arg(ERASE_COMPILE_ARG)
++            .args(&args)
++            .env_remove("VERUS_FINE_TIMING")
++            .env_remove("CARGO_MAKEFLAGS")
++            .stdin(std::process::Stdio::null())
++            .stdout(std::process::Stdio::piped())
++            .stderr(std::process::Stdio::piped())
++            .spawn()
++            .ok()?;
++        let pid = child.id() as i32;
++        let handle = std::thread::spawn(move || child.wait_with_output());
++        Some(SpeculativeErase { pid, handle })
++    }
++
++    fn finish(self) -> Option<Result<(), ()>> {
++        use std::io::Write;
++        let out = self.handle.join().ok()?.ok()?;
++        let _ = std::io::stdout().write_all(&out.stdout);
++        let _ = std::io::stdout().flush();
++        let _ = std::io::stderr().write_all(&out.stderr);
++        let _ = std::io::stderr().flush();
++        Some(if out.status.success() { Ok(()) } else { Err(()) })
++    }
++
++    fn discard(self) {
++        unsafe {
++            kill(self.pid, 9);
++        }
++        let _ = self.handle.join();
++    }
++}
++
+ pub(crate) fn run_with_erase_macro_compile(
+     mut rustc_args: Vec<String>,
+     compile: bool,
+@@ -226,6 +288,17 @@ pub fn run(
+         None
+     };
+ 
++    crate::fine_time::mark("drv_externs");
++    let speculative_erase = if std::env::var_os("VERUS_OVERLAP_ERASE").is_some()
++        && !verifier.compile
++        && !verifier.args.no_lifetime
++        && verifier.args.vstd == Vstd::Imported
++    {
++        // the argument list is exactly the one the sequential call below uses
++        SpeculativeErase::start(&rustc_args)
++    } else {
++        None
++    };
+     let time0 = Instant::now();
+     let mut rustc_args_verify = rustc_args.clone();
+     rustc_args_verify.extend(["--cfg", "verus_keep_ghost"].map(|s| s.to_string()));
+@@ -244,6 +317,7 @@ pub fn run(
+         verus_externs,
+         spans: None,
+     };
++    crate::fine_time::mark("drv_pre_compile");
+     let status = run_compiler(rustc_args_verify.clone(), true, false, &mut verifier_callbacks);
+     let VerifierCallbacksEraseMacro {
+         verifier,
+@@ -254,6 +328,7 @@ pub fn run(
+         ..
+     } = verifier_callbacks;
+     let time1 = Instant::now();
++    crate::fine_time::mark("drv_verify_returned");
+     let time_lifetime = match (lifetime_start_time, lifetime_end_time) {
+         (Some(t1), Some(t2)) => t2 - t1,
+         _ => Duration::new(0, 0),
+@@ -265,6 +340,9 @@ pub fn run(
+     };
+ 
+     if status.is_err() || verifier.encountered_vir_error {
++        if let Some(se) = speculative_erase {
++            se.discard();
++        }
+         return (
+             verifier,
+             Stats {
+@@ -278,12 +356,18 @@ pub fn run(
+     }
+ 
+     let compile_status = if !verifier.compile && verifier.args.no_lifetime {
++        if let Some(se) = speculative_erase {
++            se.discard();
++        }
+         Ok(())
++    } else if let Some(r) = speculative_erase.and_then(|se| se.finish()) {
++        r
+     } else {
+         run_with_erase_macro_compile(rustc_args, verifier.compile, verifier.args.vstd)
+     };
+ 
+     let time2 = Instant::now();
++    crate::fine_time::mark("drv_erase_compile");
+ 
+     let stats = Stats {
+         time_rustc,
+diff --git a/source/rust_verify/src/import_export.rs b/source/rust_verify/src/import_export.rs
+index 6865886f2..861e34c22 100644
+--- a/source/rust_verify/src/import_export.rs
++++ b/source/rust_verify/src/import_export.rs
+@@ -6,7 +6,7 @@ use std::collections::HashMap;
+ use std::sync::Arc;
+ use vir::ast::{Krate, Mode, VirErr};
+ 
+-#[derive(Debug, Deserialize, Serialize)]
++#[derive(Clone, Debug, Deserialize, Serialize)]
+ pub(crate) struct CrateMetadata {
+     pub crate_id: u64,
+     pub original_files: HashMap<Vec<u8>, FileStartEndPos>,
+@@ -24,6 +24,11 @@ pub(crate) struct ImportOutput {
+     pub(crate) metadatas: Vec<CrateMetadata>,
+ }
+ 
++type ImportKey = (String, u64, std::time::SystemTime);
++static IMPORT_CACHE: std::sync::LazyLock<
++    std::sync::Mutex<HashMap<ImportKey, (Krate, CrateMetadata)>>,
++> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
++
+ pub(crate) fn import_crates(
+     args: &Args,
+     import_virs_via_cargo: Vec<(String, String)>,
+@@ -33,6 +38,18 @@ pub(crate) fn import_crates(
+     let mut vir_crates = Vec::new();
+     for (crate_name, file_path) in args.import.iter().chain(import_virs_via_cargo.iter()) {
+         crate_names.push(crate_name.clone());
++        // Resident mode: reuse an already deserialized library if the file is unchanged.
++        let cache_key = std::env::var_os("VERUS_IMPORT_CACHE").and_then(|_| {
++            let md = std::fs::metadata(file_path).ok()?;
++            Some((file_path.clone(), md.len(), md.modified().ok()?))
++        });
++        if let Some(key) = &cache_key {
++            if let Some((krate, metadata)) = IMPORT_CACHE.lock().unwrap().get(key) {
++                vir_crates.push(krate.clone());
++                metadatas.push(metadata.clone());
++                continue;
++            }
++        }
+         let file = std::io::BufReader::new(match std::fs::File::open(file_path) {
+             Ok(file) => file,
+             Err(err) => {
+@@ -52,6 +69,9 @@ pub(crate) fn import_crates(
+         };
+         //   let libcrate: Krate = serde_json::from_reader(file).expect("read crate from file");
+         // We can also look at other packages: https://github.com/djkoloski/rust_serialization_benchmark
++        if let Some(key) = cache_key {
++            IMPORT_CACHE.lock().unwrap().insert(key, (krate.clone(), metadata.clone()));
++        }
+         vir_crates.push(krate);
+         metadatas.push(metadata);
+     }
+diff --git a/source/rust_verify/src/lib.rs b/source/rust_verify/src/lib.rs
+index 83d1ba4da..5197ec015 100644
+--- a/source/rust_verify/src/lib.rs
++++ b/source/rust_verify/src/lib.rs
+@@ -76,5 +76,12 @@ mod spans;
+ mod trait_conflicts;
+ mod user_filter;
+ pub mod util;
++pub mod fine_time;
+ pub mod verifier;
+ pub mod verus_items;
++
++/// Clears process-wide state left by a previous verification run in the same
++/// process (used by `rust_verify --internal-serve`).
++pub fn reset_process_globals() {
++    rustc_mir_build_verus::verus::reset_verus_globals();
++}
+diff --git a/source/rust_verify/src/lifetime.rs b/source/rust_verify/src/lifetime.rs
+index 6ad97ed99..80c6a8b2d 100644
+--- a/source/rust_verify/src/lifetime.rs
++++ b/source/rust_verify/src/lifetime.rs
+@@ -300,11 +300,138 @@ struct Diagnostic {
+ 
+ pub const LIFETIME_DRIVER_ARG: &'static str = "--internal-lifetime-driver";
+ 
++pub const LIFETIME_SERVE_ARG: &'static str = "--internal-lifetime-serve";
++
++unsafe extern "C" {
++    fn dup(fd: i32) -> i32;
++    fn dup2(oldfd: i32, newfd: i32) -> i32;
++    fn close(fd: i32) -> i32;
++}
++
++/// Resident lifetime checker (child side). Reads requests "<len>\n<code>" on
++/// stdin, runs the same driver as `--internal-lifetime-driver` with fd 2
++/// redirected to a file, and answers "<0|1> <len>\n<captured stderr>".
++pub fn lifetime_serve(program: String) {
++    use std::io::{BufRead, Read, Write};
++    use std::os::unix::io::AsRawFd;
++    let stdin = std::io::stdin();
++    let mut input = stdin.lock();
++    let err_path =
++        std::env::temp_dir().join(format!("verus-lifetime-{}.stderr", std::process::id()));
++    loop {
++        let mut len_line = String::new();
++        if input.read_line(&mut len_line).unwrap_or(0) == 0 {
++            break;
++        }
++        let Ok(n) = len_line.trim().parse::<usize>() else { break };
++        let mut buf = vec![0u8; n];
++        if input.read_exact(&mut buf).is_err() {
++            break;
++        }
++        let code = String::from_utf8(buf).unwrap_or_default();
++        crate::reset_process_globals();
++        let _ = std::io::stderr().flush();
++        let file = std::fs::File::create(&err_path).expect("lifetime stderr file");
++        let saved = unsafe { dup(2) };
++        unsafe { dup2(file.as_raw_fd(), 2) };
++        let args = vec![
++            program.clone(),
++            LifetimeFileLoader::FILENAME.to_string(),
++            "--error-format=json".to_string(),
++        ];
++        let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++            lifetime_rustc_driver(&args[..], code)
++        }))
++        .is_ok();
++        let _ = std::io::stderr().flush();
++        unsafe {
++            dup2(saved, 2);
++            close(saved);
++        }
++        drop(file);
++        let out = std::fs::read(&err_path).unwrap_or_default();
++        let _ = std::fs::remove_file(&err_path);
++        let mut stdout = std::io::stdout().lock();
++        let _ = write!(stdout, "{} {}\n", if ok { 0 } else { 1 }, out.len());
++        let _ = stdout.write_all(&out);
++        let _ = stdout.flush();
++    }
++    let _ = std::fs::remove_file(&err_path);
++}
++
++struct LifetimeServer {
++    child: std::process::Child,
++    stdin: std::process::ChildStdin,
++    stdout: std::io::BufReader<std::process::ChildStdout>,
++}
++
++static LIFETIME_SERVER: std::sync::Mutex<Option<LifetimeServer>> = std::sync::Mutex::new(None);
++
++/// Parent side: with VERUS_LIFETIME_SERVER set, send the generated code to a
++/// long-lived child instead of spawning one per call. Returns None (and the
++/// caller falls back to the per-call child) on any failure, so the verdict path
++/// is the original one whenever the server cannot answer cleanly.
++fn lifetime_server_run(rust_code: &str) -> Option<String> {
++    use std::io::{BufRead, Read, Write};
++    if std::env::var_os("VERUS_LIFETIME_SERVER").is_none() {
++        return None;
++    }
++    let mut guard = LIFETIME_SERVER.lock().ok()?;
++    if guard.is_none() {
++        let mut child = std::process::Command::new(std::env::current_exe().ok()?)
++            .env_remove("CARGO_MAKEFLAGS")
++            .env_remove("VERUS_FINE_TIMING")
++            .arg(LIFETIME_SERVE_ARG)
++            .stdin(std::process::Stdio::piped())
++            .stdout(std::process::Stdio::piped())
++            .stderr(std::process::Stdio::null())
++            .spawn()
++            .ok()?;
++        let stdin = child.stdin.take()?;
++        let stdout = std::io::BufReader::new(child.stdout.take()?);
++        *guard = Some(LifetimeServer { child, stdin, stdout });
++    }
++    let srv = guard.as_mut()?;
++    let result = (|| -> Option<String> {
++        write!(srv.stdin, "{}\n", rust_code.len()).ok()?;
++        srv.stdin.write_all(rust_code.as_bytes()).ok()?;
++        srv.stdin.flush().ok()?;
++        let mut header = String::new();
++        if srv.stdout.read_line(&mut header).ok()? == 0 {
++            return None;
++        }
++        let mut parts = header.split_whitespace();
++        let ok: u32 = parts.next()?.parse().ok()?;
++        let n: usize = parts.next()?.parse().ok()?;
++        let mut buf = vec![0u8; n];
++        srv.stdout.read_exact(&mut buf).ok()?;
++        if ok != 0 {
++            return None;
++        }
++        String::from_utf8(buf).ok()
++    })();
++    if result.is_none() {
++        let _ = srv.child.kill();
++        let _ = srv.child.wait();
++        *guard = None;
++    }
++    result
++}
++
+ pub fn lifetime_rustc_driver(rustc_args: &[String], rust_code: String) {
+     let mut callbacks = LifetimeCallbacks { code: rust_code };
+     rustc_driver::run_compiler(rustc_args, &mut callbacks)
+ }
+ 
++/// With VERUS_LIFETIME_MEMO set, results of the trait-conflict rustc run are
++/// cached in this process keyed by the exact generated code (the run is a pure
++/// function of that text and the fixed driver arguments). In LLM loops the
++/// generated code rarely changes between candidates because proof bodies are
++/// erased before it is emitted.
++static LIFETIME_MEMO: std::sync::Mutex<Option<std::collections::HashMap<String, (bool, String)>>> =
++    std::sync::Mutex::new(None);
++const LIFETIME_MEMO_CAP: usize = 256;
++
+ pub(crate) fn check_tracked_lifetimes<'tcx>(
+     spans: &SpanContext,
+     vir_crate: &vir::ast::Krate,
+@@ -322,9 +449,26 @@ pub(crate) fn check_tracked_lifetimes<'tcx>(
+     }
+     let rustc_args = vec![LIFETIME_DRIVER_ARG, LifetimeFileLoader::FILENAME, "--error-format=json"];
+ 
++    let use_memo = std::env::var_os("VERUS_LIFETIME_MEMO").is_some();
++    let memo_hit: Option<(bool, String)> = if use_memo {
++        LIFETIME_MEMO.lock().ok().and_then(|g| g.as_ref().and_then(|m| m.get(&rust_code).cloned()))
++    } else {
++        None
++    };
++    let served = if memo_hit.is_some() { None } else { lifetime_server_run(&rust_code) };
++    let spawned_output;
++    let child_success;
++    let rust_output: &str = if let Some((ok, out)) = &memo_hit {
++        child_success = *ok;
++        out.trim()
++    } else if let Some(out) = &served {
++        child_success = true;
++        out.trim()
++    } else {
+     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+         // avoid warning about jobserver fd
+         .env_remove("CARGO_MAKEFLAGS")
++        .env_remove("VERUS_FINE_TIMING")
+         .args(&rustc_args[..])
+         .stdin(std::process::Stdio::piped())
+         .stdout(std::process::Stdio::piped())
+@@ -336,7 +480,19 @@ pub(crate) fn check_tracked_lifetimes<'tcx>(
+     child_stdin.write(rust_code.as_bytes()).expect("failed to send code to lifetime rustc");
+     std::mem::drop(child_stdin);
+     let run = child.wait_with_output().expect("lifetime rustc wait failed");
+-    let rust_output = std::str::from_utf8(&run.stderr[..]).unwrap().trim();
++    spawned_output = run.stderr;
++    child_success = run.status.success();
++    std::str::from_utf8(&spawned_output[..]).unwrap().trim()
++    };
++    if use_memo && memo_hit.is_none() {
++        if let Ok(mut g) = LIFETIME_MEMO.lock() {
++            let m = g.get_or_insert_with(std::collections::HashMap::new);
++            if m.len() >= LIFETIME_MEMO_CAP {
++                m.clear();
++            }
++            m.insert(rust_code.clone(), (child_success, rust_output.to_string()));
++        }
++    }
+     let mut msgs: Vec<Message> = Vec::new();
+     let debug = false;
+     if rust_output.len() > 0 {
+@@ -406,7 +562,7 @@ pub(crate) fn check_tracked_lifetimes<'tcx>(
+     if debug {
+         dbg!(msgs.len());
+     }
+-    if msgs.len() == 0 && !run.status.success() {
++    if msgs.len() == 0 && !child_success {
+         Err(error("lifetime checking failed"))
+     } else {
+         Ok(msgs)
+diff --git a/source/rust_verify/src/main.rs b/source/rust_verify/src/main.rs
+index a777a7e7f..96458a10f 100644
+--- a/source/rust_verify/src/main.rs
++++ b/source/rust_verify/src/main.rs
+@@ -25,15 +25,73 @@ fn os_setup() -> Result<(), Box<dyn std::error::Error>> {
+ }
+ 
+ pub fn main() {
++    let argv: Vec<String> = std::env::args().collect();
++    if argv.get(1).map(|s| s.as_str()) == Some(rust_verify::lifetime::LIFETIME_SERVE_ARG) {
++        rust_verify::lifetime::lifetime_serve(argv[0].clone());
++        return;
++    }
++    if argv.get(1).map(|s| s.as_str()) == Some("--internal-serve") {
++        serve(argv[0].clone());
++        return;
++    }
++    std::process::exit(verus_main(argv));
++}
++
++/// Resident mode: verify one request per stdin line, {"cwd": ..., "args": [...]},
++/// and end each with a sentinel line carrying the exit code. Keeps the process,
++/// the loaded rustc library and (with VERUS_IMPORT_CACHE) imported VIR alive.
++fn serve(program: String) {
++    use std::io::{BufRead, Write};
++    const SENTINEL: &str = "\x1eVERUS-SERVE-DONE ";
++    let stdin = std::io::stdin();
++    for line in stdin.lock().lines() {
++        let Ok(line) = line else { break };
++        if line.trim().is_empty() {
++            continue;
++        }
++        let rc = match serde_json::from_str::<serde_json::Value>(&line) {
++            Err(_) => 2,
++            Ok(req) => {
++                let cwd = req["cwd"].as_str().unwrap_or(".").to_string();
++                let mut argv = vec![program.clone()];
++                if let Some(a) = req["args"].as_array() {
++                    argv.extend(a.iter().filter_map(|x| x.as_str().map(String::from)));
++                }
++                if std::env::set_current_dir(&cwd).is_err() {
++                    2
++                } else {
++                    let rc = std::panic::catch_unwind(|| verus_main(argv)).unwrap_or(101);
++                    rust_verify::fine_time::mark("req_end");
++                    rc
++                }
++            }
++        };
++        // the same sentinel on stderr lets the client stop reading stderr
++        // exactly when this request's diagnostics are complete
++        eprintln!("{}{{\"rc\":{}}}", SENTINEL, rc);
++        let _ = std::io::stderr().flush();
++        println!("{}{{\"rc\":{}}}", SENTINEL, rc);
++        let _ = std::io::stdout().flush();
++    }
++}
++
++fn verus_main(argv: Vec<String>) -> i32 {
++    rust_verify::fine_time::reset();
++    rust_verify::fine_time::mark("req_start");
++    rust_verify::reset_process_globals();
+     let mut dep_tracker = rust_verify::cargo_verus_dep_tracker::DepTracker::init();
+     let via_cargo = dep_tracker.compare_env(rust_verify::cargo_verus::VERUS_DRIVER_VIA_CARGO, "1");
+     // For now, verus_builtin, vstd, etc. must be rebuilt for each via_cargo crate:
+     let via_cargo_rebuild_verus_libs = via_cargo;
+ 
+-    let mut internal_args = std::env::args();
++    let mut internal_args = argv.clone().into_iter();
+     let internal_program = internal_args.next().unwrap();
+     let (build_test_mode, has_rustc) = if let Some(first_arg) = internal_args.next() {
+         match first_arg.as_str() {
++            rust_verify::driver::ERASE_COMPILE_ARG => {
++                let args: Vec<String> = internal_args.collect();
++                return if rust_verify::driver::erase_compile_child(args) { 0 } else { 1 };
++            }
+             rust_verify::lifetime::LIFETIME_DRIVER_ARG => {
+                 let mut internal_args: Vec<_> = internal_args.collect();
+                 internal_args.insert(0, internal_program);
+@@ -41,7 +99,7 @@ pub fn main() {
+                 use std::io::Read;
+                 std::io::stdin().read_to_string(&mut buffer).expect("cannot read stdin");
+                 rust_verify::lifetime::lifetime_rustc_driver(&internal_args[..], buffer);
+-                return;
++                return 0;
+             }
+             arg if arg.contains("rustc") => {
+                 // Setting RUSTC_WRAPPER causes Cargo to pass rustc path as the first argument.
+@@ -64,14 +122,19 @@ pub fn main() {
+     );
+     let logger_handler =
+         rustc_session::EarlyDiagCtxt::new(rustc_session::config::ErrorOutputType::default());
+-    rustc_driver::init_logger(&logger_handler, rustc_log::LoggerConfig::from_env("RUSTVERIFY_LOG"));
++    // A resident process (--internal-serve) runs this function many times; the
++    // global logger may only be installed once.
++    static LOGGER: std::sync::Once = std::sync::Once::new();
++    LOGGER.call_once(|| {
++        rustc_driver::init_logger(&logger_handler, rustc_log::LoggerConfig::from_env("RUSTVERIFY_LOG"))
++    });
+ 
+     if via_cargo != has_rustc {
+         let _ = logger_handler.early_err("Error: VERUS_DRIVER_VIA_CARGO must be 1 if and only if 'rustc' is the first argument to verus");
+-        std::process::exit(1);
++        return 1;
+     }
+ 
+-    let mut args = if build_test_mode || via_cargo { internal_args } else { std::env::args() };
++    let mut args = if build_test_mode || via_cargo { internal_args } else { argv.clone().into_iter() };
+     let program =
+         if build_test_mode || via_cargo { internal_program } else { args.next().unwrap() };
+ 
+@@ -97,7 +160,7 @@ pub fn main() {
+     if is_direct_rustc_call {
+         args.insert(0, program.clone());
+         rust_verify::driver::run_rustc_compiler_directly(&args);
+-        return;
++        return 0;
+     }
+ 
+     let via_cargo = via_cargo.then(|| rust_verify::config::parse_cargo_args(&program, &mut args));
+@@ -114,7 +177,7 @@ pub fn main() {
+         } else {
+             println!("{}", build_info);
+         }
+-        return;
++        return 0;
+     }
+ 
+     let via_cargo_compile = via_cargo
+@@ -146,6 +209,7 @@ pub fn main() {
+         build_test_mode || via_cargo_rebuild_verus_libs,
+     );
+ 
++    rust_verify::fine_time::mark("main_after_run");
+     let total_time_1 = std::time::Instant::now();
+     let total_time = total_time_1 - total_time_0;
+ 
+@@ -538,9 +602,7 @@ pub fn main() {
+     }
+ 
+     match status {
+-        Ok(()) => (),
+-        Err(_) => {
+-            std::process::exit(1);
+-        }
++        Ok(()) => 0,
++        Err(_) => 1,
+     }
+ }
+diff --git a/source/rust_verify/src/verifier.rs b/source/rust_verify/src/verifier.rs
+index 31b1331ce..48998aa40 100644
+--- a/source/rust_verify/src/verifier.rs
++++ b/source/rust_verify/src/verifier.rs
+@@ -1328,6 +1328,7 @@ impl Verifier {
+             PreludeConfig { arch_word_bits: ctx.arch_word_bits, solver: self.args.solver },
+             profile_all_file_name.as_ref(),
+         )?;
++        crate::fine_time::mark("b_air_ctx_prelude");
+         if self.args.solver_version_check {
+             air_context.set_expected_solver_version(match self.args.solver {
+                 air::context::SmtSolver::Z3 => crate::consts::EXPECTED_Z3_VERSION.to_string(),
+@@ -1354,6 +1355,7 @@ impl Verifier {
+             ));
+         }
+ 
++        crate::fine_time::mark("b_fuel");
+         let assoc_type_decl_commands =
+             vir::assoc_types_to_air::assoc_type_decls_to_air(ctx, &krate.traits);
+         self.run_commands(
+@@ -1381,6 +1383,7 @@ impl Verifier {
+             &("Datatypes".to_string()),
+         );
+ 
++        crate::fine_time::mark("b_datatypes");
+         let trait_commands = vir::traits::traits_to_air(ctx, &krate);
+         let trait_type_bounds_commands = vir::traits::trait_bound_axioms(ctx, &krate.traits);
+         let trait_commands = Arc::new(
+@@ -1404,6 +1407,7 @@ impl Verifier {
+             &("Associated-Type-Impls".to_string()),
+         );
+ 
++        crate::fine_time::mark("b_traits");
+         let mut function_decl_commands = vec![];
+ 
+         // Declare the function symbols
+@@ -1418,6 +1422,7 @@ impl Verifier {
+         ctx.fun = None;
+ 
+         let function_decl_commands = Arc::new(function_decl_commands);
++        crate::fine_time::mark("b_fn_decls");
+ 
+         let bucket = self.get_bucket(bucket_id);
+         let mut opgen = OpGenerator::new(ctx, krate, bucket.clone());
+@@ -1930,6 +1935,7 @@ impl Verifier {
+         mut global_ctx: vir::context::GlobalCtx,
+     ) -> Result<vir::context::GlobalCtx, VirErr> {
+         let time_verify_start = Instant::now();
++        crate::fine_time::mark("vb_start");
+ 
+         self.bucket_stats.insert(bucket_id.clone(), Default::default());
+ 
+@@ -1957,6 +1963,7 @@ impl Verifier {
+             true,
+             true,
+         );
++        crate::fine_time::mark("vb_prune");
+         let mono_abstract_datatypes = mono_abstract_datatypes.unwrap();
+         let module = pruned_krate
+             .modules
+@@ -1981,6 +1988,7 @@ impl Verifier {
+             vir::printer::write_krate(&mut file, &pruned_krate, &self.args.log_args.vir_log_option);
+         }
+ 
++        crate::fine_time::mark("vb_ctx_new");
+         let krate_sst = vir::ast_to_sst_crate::ast_to_sst_krate(
+             &mut ctx,
+             reporter,
+@@ -1996,11 +2004,14 @@ impl Verifier {
+                 &self.args.log_args.vir_log_option,
+             );
+         }
++        crate::fine_time::mark("vb_ast_to_sst");
+         let krate_sst = vir::poly::poly_krate_for_module(&mut ctx, &krate_sst);
+ 
++        crate::fine_time::mark("vb_poly");
+         let VerifyBucketOut { time_smt_init, time_smt_run, rlimit_count } =
+             self.verify_bucket(reporter, &krate_sst, source_map, bucket_id, &mut ctx)?;
+ 
++        crate::fine_time::mark("vb_verify_bucket");
+         global_ctx = ctx.free();
+ 
+         let time_verify_end = Instant::now();
+@@ -2027,6 +2038,7 @@ impl Verifier {
+         spans: &SpanContext,
+     ) -> Result<(), VerifyErr> {
+         let time_verify_sequential_start = Instant::now();
++        crate::fine_time::mark("vci_start");
+ 
+         let reporter = Reporter::new(spans, compiler);
+         let krate = self.vir_crate.clone().expect("vir_crate should be initialized");
+@@ -2060,8 +2072,10 @@ impl Verifier {
+             self.args.check_api_safety,
+             self.args.axiom_usage_info,
+         )?;
++        crate::fine_time::mark("vci_global_ctx_new");
+         vir::recursive_types::check_traits(&krate, &global_ctx)?;
+         let krate = vir::ast_simplify::simplify_krate(&mut global_ctx, &krate)?;
++        crate::fine_time::mark("vci_check_traits_simplify");
+ 
+         if self.args.log_all || self.args.log_args.log_vir_simple {
+             let mut file = self.create_log_file(None, crate::config::VIR_SIMPLE_FILE_SUFFIX)?;
+@@ -2108,6 +2122,7 @@ impl Verifier {
+         let bucket_ids: Vec<BucketId> = buckets.iter().map(|p| p.0.clone()).collect();
+         self.buckets = buckets.into_iter().collect();
+ 
++        crate::fine_time::mark("vci_buckets");
+         let time_verify_sequential_end = Instant::now();
+         self.time_verify_crate_sequential =
+             time_verify_sequential_end - time_verify_sequential_start;
+@@ -2708,6 +2723,7 @@ impl Verifier {
+             |err: VirErr| (err, ctxt_diagnostics.borrow_mut().drain(..).collect());
+ 
+         let crate_items = crate::external::get_crate_items(&ctxt).map_err(map_err_diagnostics)?;
++crate::fine_time::mark("cv_get_crate_items");
+         if !self.args.no_lifetime {
+             crate::erase::setup_verus_aware_ids(&crate_items);
+         }
+@@ -2721,6 +2737,7 @@ impl Verifier {
+ 
+         let time_hir1 = Instant::now();
+         self.time_hir = time_hir1 - time_hir0;
++        crate::fine_time::mark("cv_hir_check");
+ 
+         let time0 = Instant::now();
+ 
+@@ -2730,6 +2747,7 @@ impl Verifier {
+             crate::rust_to_vir::crate_to_vir(&mut ctxt, &other_vir_crates, &crate_items)
+                 .map_err(map_err_diagnostics)?;
+ 
++        crate::fine_time::mark("cv_rust_to_vir");
+         let time2 = Instant::now();
+         let vir_crate = vir::ast_sort::sort_krate(&vir_crate);
+         self.current_crate_modules = Some(vir_crate.modules.clone());
+@@ -2759,10 +2777,12 @@ impl Verifier {
+         // - traits::demote_foreign_traits
+         // - GlobalCtx::new
+         // - well_formed::check_crate
++        crate::fine_time::mark("cv_sort_filter");
+         let mut vir_crates: Vec<Krate> = other_vir_crates;
+         vir_crates.push(vir_crate);
+         let unpruned_crate =
+             vir::ast_simplify::merge_krates(vir_crates).map_err(map_err_diagnostics)?;
++            crate::fine_time::mark("cv_merge_krates");
+         let (vir_crate, _, _, _, _, _) = vir::prune::prune_krate_for_module_or_krate(
+             &unpruned_crate,
+             &Arc::new(crate_name.clone()),
+@@ -2775,6 +2795,7 @@ impl Verifier {
+         let vir_crate =
+             vir::traits::merge_external_traits(vir_crate).map_err(map_err_diagnostics)?;
+ 
++        crate::fine_time::mark("cv_prune_merge_ext_traits");
+         Arc::make_mut(&mut current_vir_crate).arch.word_bits = vir_crate.arch.word_bits;
+ 
+         crate::import_export::export_crate(
+@@ -2791,6 +2812,7 @@ impl Verifier {
+                 .map_err(map_err_diagnostics)?;
+             vir::printer::write_krate(&mut file, &vir_crate, &self.args.log_args.vir_log_option);
+         }
++        crate::fine_time::mark("cv_export");
+         let path_to_well_known_item = crate::def::path_to_well_known_item(&ctxt);
+ 
+         let vir_crate =
+@@ -2801,6 +2823,7 @@ impl Verifier {
+         let vir_crate = vir::traits::fixup_ens_has_return_for_trait_method_impls(vir_crate)
+             .map_err(|e| (e, Vec::new()))?;
+ 
++        crate::fine_time::mark("cv_demote_inherit");
+         if self.args.check_api_safety {
+             vir::safe_api::check_safe_api(&vir_crate).map_err(|e| (e, Vec::new()))?;
+         }
+@@ -2824,6 +2847,7 @@ impl Verifier {
+                 }
+             }
+         }
++        crate::fine_time::mark("cv_well_formed");
+         check_crate_result1.map_err(|e| (e, Vec::new()))?;
+         check_crate_result.map_err(|e| (e, Vec::new()))?;
+         let vir_crate = vir::autospec::resolve_autospec(&vir_crate).map_err(|e| (e, Vec::new()))?;
+@@ -2831,6 +2855,7 @@ impl Verifier {
+             vir::modes::check_crate(&vir_crate, self.args.new_mut_ref)
+                 .map_err(|e| (e, Vec::new()))?;
+ 
++        crate::fine_time::mark("cv_autospec_modes");
+         self.vir_crate = Some(vir_crate.clone());
+         self.crate_name = Some(crate_name);
+         self.crate_names = Some(crate_names);
+@@ -2864,6 +2889,7 @@ impl Verifier {
+             .map_err(|e| (e, Vec::new()))?;
+         }
+ 
++        crate::fine_time::mark("cv_erasure_setup");
+         // These can invoke mir_borrowck when opaque types are involved.
+         // Thus, we can only run these after initializing erasure_hints
+         tcx.ensure_ok().check_private_in_public(());
+@@ -2871,6 +2897,7 @@ impl Verifier {
+             tcx.ensure_ok().check_mod_privacy(module);
+         });
+ 
++        crate::fine_time::mark("cv_privacy");
+         let time4 = Instant::now();
+         self.time_vir = time4 - time0;
+         self.time_vir_rust_to_vir = time2 - time1;
+@@ -2946,6 +2973,7 @@ fn hir_crate<'tcx>(tcx: TyCtxt<'tcx>, _: ()) -> rustc_hir::Crate<'tcx> {
+ 
+ impl rustc_driver::Callbacks for VerifierCallbacksEraseMacro {
+     fn config(&mut self, config: &mut rustc_interface::interface::Config) {
++        crate::fine_time::mark("cb_config");
+         if let Some(mut dep_tracker) = self.verifier.dep_tracker.take() {
+             let import_dep_if_present = &self
+                 .verifier
+@@ -3017,6 +3045,7 @@ impl rustc_driver::Callbacks for VerifierCallbacksEraseMacro {
+         tcx: TyCtxt<'tcx>,
+     ) -> rustc_driver::Compilation {
+         self.rust_end_time = Some(Instant::now());
++        crate::fine_time::mark("ae_start");
+ 
+         if let Some(_guar) = compiler.sess.dcx().has_errors() {
+             self.verifier.encountered_error = true;
+@@ -3051,6 +3080,7 @@ impl rustc_driver::Callbacks for VerifierCallbacksEraseMacro {
+             }
+         };
+         let time_import1 = Instant::now();
++        crate::fine_time::mark("ae_import");
+         self.verifier.time_import = time_import1 - time_import0;
+         let verus_items =
+             Arc::new(crate::verus_items::from_diagnostic_items(&tcx.all_diagnostic_items(())));
+@@ -3097,6 +3127,7 @@ impl rustc_driver::Callbacks for VerifierCallbacksEraseMacro {
+                 return rustc_driver::Compilation::Stop;
+             }
+             self.lifetime_start_time = Some(Instant::now());
++            crate::fine_time::mark("ae_construct_vir");
+             let status = if self.verifier.args.no_lifetime {
+                 Ok(vec![])
+             } else {
+@@ -3125,6 +3156,7 @@ impl rustc_driver::Callbacks for VerifierCallbacksEraseMacro {
+                 )
+             };
+             self.lifetime_end_time = Some(Instant::now());
++            crate::fine_time::mark("ae_trait_conflict_check");
+             match status {
+                 Ok(msgs) => {
+                     if msgs.len() > 0 {
+@@ -3171,6 +3203,7 @@ impl rustc_driver::Callbacks for VerifierCallbacksEraseMacro {
+             return rustc_driver::Compilation::Stop;
+         }
+ 
++        crate::fine_time::mark("ae_mir_lifetime");
+         self.spans = Some(spans);
+         self.finish_verus(compiler);
+ 
+@@ -3211,7 +3244,9 @@ impl VerifierCallbacksEraseMacro {
+ 
+     fn finish_verus(&mut self, compiler: &Compiler) {
+         let spans = self.spans.clone().unwrap();
+-        match self.verifier.verify_crate(compiler, &spans) {
++        let r = self.verifier.verify_crate(compiler, &spans);
++        crate::fine_time::mark("fv_verify_crate");
++        match r {
+             Ok(()) => {}
+             Err(err) => {
+                 if let VerifyErr::Vir(err) = err {
+diff --git a/source/rustc_mir_build_additional_files/verus.rs b/source/rustc_mir_build_additional_files/verus.rs
+index 5eea32264..53a74a323 100644
+--- a/source/rustc_mir_build_additional_files/verus.rs
++++ b/source/rustc_mir_build_additional_files/verus.rs
+@@ -109,6 +109,15 @@ static VERUS_AWARE_DEF_IDS: RwLock<Option<Arc<HashSet<LocalDefId>>>> = RwLock::n
+ /// Used to communicate the VerusErasureCtxt
+ static VERUS_ERASURE_CTXT: RwLock<Option<Arc<VerusErasureCtxt>>> = RwLock::new(None);
+ 
++/// Clears the per-run globals so that one process can verify several crates in
++/// sequence (rust_verify --internal-serve).
++pub fn reset_verus_globals() {
++    *VERUS_AWARE_DEF_IDS.write().unwrap_or_else(|e| e.into_inner()) = None;
++    *VERUS_ERASURE_CTXT.write().unwrap_or_else(|e| e.into_inner()) = None;
++    VERUS_AWARE_DEF_IDS.clear_poison();
++    VERUS_ERASURE_CTXT.clear_poison();
++}
++
+ pub fn set_verus_aware_def_ids(ids: Arc<HashSet<LocalDefId>>) {
+     let v: &mut Option<Arc<HashSet<LocalDefId>>> = &mut VERUS_AWARE_DEF_IDS.write().unwrap();
+     if v.is_some() {
+diff --git a/source/vir/src/ast_util.rs b/source/vir/src/ast_util.rs
+index 281f68703..817b2d0f0 100644
+--- a/source/vir/src/ast_util.rs
++++ b/source/vir/src/ast_util.rs
+@@ -1038,7 +1038,10 @@ impl FunctionKind {
+ 
+ // Return a non-TraitMethodImpl for f
+ // (if f points to a TraitMethodImpl, return the corresponding method instead)
+-pub(crate) fn get_non_trait_impl(func_map: &HashMap<Fun, Function>, f: &Fun) -> Option<Function> {
++pub(crate) fn get_non_trait_impl<S: std::hash::BuildHasher>(
++    func_map: &std::collections::HashMap<Fun, Function, S>,
++    f: &Fun,
++) -> Option<Function> {
+     if let Some(function) = func_map.get(f) {
+         if let FunctionKind::TraitMethodImpl { method, .. } = &function.x.kind {
+             if let Some(function) = func_map.get(method) {
+diff --git a/source/vir/src/lib.rs b/source/vir/src/lib.rs
+index ed459fd42..bd66d8660 100644
+--- a/source/vir/src/lib.rs
++++ b/source/vir/src/lib.rs
+@@ -55,6 +55,7 @@ pub mod modes;
+ pub mod poly;
+ pub mod prelude;
+ pub mod printer;
++pub mod fine_time;
+ pub mod prune;
+ pub mod recursion;
+ pub mod recursive_types;
+diff --git a/source/vir/src/prune.rs b/source/vir/src/prune.rs
+index 4db1cd814..caec65def 100644
+--- a/source/vir/src/prune.rs
++++ b/source/vir/src/prune.rs
+@@ -17,7 +17,138 @@ use crate::def::{
+ use crate::poly::MonoTyp;
+ use crate::resolve_axioms::{ResolvableType, ResolvedTypeCollection};
+ use air::scope_map::ScopeMap;
+-use std::collections::{HashMap, HashSet};
++
++// Optional FxHash (rustc-hash algorithm) for prune's maps and sets
++// (env VERUS_PRUNE_FXHASH). Prune hashes every imported `Fun` path several times
++// per bucket; SipHash dominates that cost. Without the env var the maps use
++// std's randomly seeded SipHash exactly as before.
++mod fxh {
++    use std::collections::hash_map::{DefaultHasher, RandomState};
++    use std::convert::TryInto;
++    use std::hash::{BuildHasher, Hasher};
++    const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
++    #[derive(Default, Clone, Copy)]
++    pub struct FxHasher {
++        hash: u64,
++    }
++    impl FxHasher {
++        #[inline]
++        fn add(&mut self, i: u64) {
++            self.hash = (self.hash.rotate_left(5) ^ i).wrapping_mul(SEED);
++        }
++    }
++    impl Hasher for FxHasher {
++        #[inline]
++        fn write(&mut self, mut bytes: &[u8]) {
++            while bytes.len() >= 8 {
++                self.add(u64::from_le_bytes(bytes[..8].try_into().unwrap()));
++                bytes = &bytes[8..];
++            }
++            if bytes.len() >= 4 {
++                self.add(u32::from_le_bytes(bytes[..4].try_into().unwrap()) as u64);
++                bytes = &bytes[4..];
++            }
++            for &b in bytes {
++                self.add(b as u64);
++            }
++        }
++        #[inline]
++        fn write_u8(&mut self, i: u8) {
++            self.add(i as u64);
++        }
++        #[inline]
++        fn write_u16(&mut self, i: u16) {
++            self.add(i as u64);
++        }
++        #[inline]
++        fn write_u32(&mut self, i: u32) {
++            self.add(i as u64);
++        }
++        #[inline]
++        fn write_u64(&mut self, i: u64) {
++            self.add(i);
++        }
++        #[inline]
++        fn write_usize(&mut self, i: usize) {
++            self.add(i as u64);
++        }
++        #[inline]
++        fn finish(&self) -> u64 {
++            self.hash
++        }
++    }
++    pub enum PruneHasher {
++        Sip(DefaultHasher),
++        Fx(FxHasher),
++    }
++    impl Hasher for PruneHasher {
++        #[inline]
++        fn write(&mut self, b: &[u8]) {
++            match self {
++                PruneHasher::Sip(h) => h.write(b),
++                PruneHasher::Fx(h) => h.write(b),
++            }
++        }
++        #[inline]
++        fn write_u8(&mut self, i: u8) {
++            match self {
++                PruneHasher::Sip(h) => h.write_u8(i),
++                PruneHasher::Fx(h) => h.write_u8(i),
++            }
++        }
++        #[inline]
++        fn write_u32(&mut self, i: u32) {
++            match self {
++                PruneHasher::Sip(h) => h.write_u32(i),
++                PruneHasher::Fx(h) => h.write_u32(i),
++            }
++        }
++        #[inline]
++        fn write_u64(&mut self, i: u64) {
++            match self {
++                PruneHasher::Sip(h) => h.write_u64(i),
++                PruneHasher::Fx(h) => h.write_u64(i),
++            }
++        }
++        #[inline]
++        fn write_usize(&mut self, i: usize) {
++            match self {
++                PruneHasher::Sip(h) => h.write_usize(i),
++                PruneHasher::Fx(h) => h.write_usize(i),
++            }
++        }
++        #[inline]
++        fn finish(&self) -> u64 {
++            match self {
++                PruneHasher::Sip(h) => h.finish(),
++                PruneHasher::Fx(h) => h.finish(),
++            }
++        }
++    }
++    fn fx_on() -> bool {
++        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        *ON.get_or_init(|| std::env::var_os("VERUS_PRUNE_FXHASH").is_some())
++    }
++    #[derive(Clone)]
++    pub struct PruneBuild(Option<RandomState>);
++    impl Default for PruneBuild {
++        fn default() -> Self {
++            if fx_on() { PruneBuild(None) } else { PruneBuild(Some(RandomState::new())) }
++        }
++    }
++    impl BuildHasher for PruneBuild {
++        type Hasher = PruneHasher;
++        #[inline]
++        fn build_hasher(&self) -> PruneHasher {
++            match &self.0 {
++                None => PruneHasher::Fx(FxHasher::default()),
++                Some(rs) => PruneHasher::Sip(rs.build_hasher()),
++            }
++        }
++    }
++}
++type HashMap<K, V> = std::collections::HashMap<K, V, fxh::PruneBuild>;
++type HashSet<K> = std::collections::HashSet<K, fxh::PruneBuild>;
+ use std::sync::Arc;
+ 
+ #[derive(Debug, Hash, Clone, PartialEq, Eq)]
+@@ -72,7 +203,7 @@ struct Ctxt {
+     trait_to_trait_impls: HashMap<TraitName, Vec<ImplName>>,
+     // For an impl "bounds ==> trait T(...t...)", point t to impl:
+     typ_to_trait_impls: HashMap<ReachedType, Vec<ImplName>>,
+-    trait_impl_map: HashMap<ImplName, ReachTraitImpl>,
++    trait_impl_map: HashMap<ImplName, Arc<ReachTraitImpl>>,
+     assoc_type_impl_map: HashMap<AssocTypeGroup, Vec<AssocTypeImpl>>,
+     // Map (D, T.f) -> D.f if D implements T.f:
+     method_map: HashMap<(ReachedType, Fun), Vec<Fun>>,
+@@ -627,7 +758,7 @@ fn overapproximate_revealed_functions(
+     // So we just make an overapproximation.
+     // (As a result, we might unnecessarily include the body of an opaque function even if
+     // we only need the opaque function's signature.)
+-    let mut reveal_group_map: HashMap<Fun, RevealGroup> = HashMap::new();
++    let mut reveal_group_map: HashMap<Fun, RevealGroup> = HashMap::default();
+     for f in reveal_groups {
+         reveal_group_map.insert(f.x.name.clone(), f.clone());
+     }
+@@ -646,6 +777,38 @@ fn overapproximate_revealed_functions(
+     }
+ }
+ 
++type BroadcastTrigs = Vec<(Vec<Fun>, Vec<ReachedType>)>;
++
++// Memoization of pure per-item work for items of imported crates (VERUS_PRUNE_MEMO).
++// A resident verifier keeps the imported crates' VIR alive (import cache), so the
++// same Arc is seen on every request; the Arc is stored with the result, which keeps
++// the pointer from being reused.
++static TRIG_MEMO: std::sync::Mutex<Option<HashMap<usize, (Function, BroadcastTrigs)>>> =
++    std::sync::Mutex::new(None);
++static IMPL_MEMO: std::sync::Mutex<Option<HashMap<usize, (crate::ast::TraitImpl, Arc<ReachTraitImpl>)>>> =
++    std::sync::Mutex::new(None);
++
++fn prune_memo_enabled() -> bool {
++    std::env::var_os("VERUS_PRUNE_MEMO").is_some()
++}
++
++fn is_imported(path: &Path, crate_name: &Ident) -> bool {
++    path.krate.as_ref().map_or(false, |k| k != crate_name)
++}
++
++fn collect_broadcast_triggers_memo(f: &Function, crate_name: &Ident, memo: bool) -> BroadcastTrigs {
++    if !(memo && is_imported(&f.x.name.path, crate_name)) {
++        return collect_broadcast_triggers(f);
++    }
++    let key = Arc::as_ptr(f) as usize;
++    if let Some((_, r)) = TRIG_MEMO.lock().unwrap().get_or_insert_with(HashMap::default).get(&key) {
++        return r.clone();
++    }
++    let r = collect_broadcast_triggers(f);
++    TRIG_MEMO.lock().unwrap().get_or_insert_with(HashMap::default).insert(key, (f.clone(), r.clone()));
++    r
++}
++
+ fn collect_broadcast_triggers(f: &Function) -> Vec<(Vec<Fun>, Vec<ReachedType>)> {
+     use crate::ast::{Exprs, TriggerAnnotation, UnaryOp};
+     let mut unary_trigs: Vec<Expr> = Vec::new();
+@@ -685,9 +848,9 @@ fn collect_broadcast_triggers(f: &Function) -> Vec<(Vec<Fun>, Vec<ReachedType>)>
+     // (Note: it's ok to err on the side of missing some function calls and types)
+     let mut trigs: Vec<(Vec<Fun>, Vec<ReachedType>)> = Vec::new();
+     for trig in &with_triggers {
+-        let mut call_set: HashSet<Fun> = HashSet::new();
++        let mut call_set: HashSet<Fun> = HashSet::default();
+         let mut calls: Vec<Fun> = Vec::new();
+-        let mut typ_set: HashSet<ReachedType> = HashSet::new();
++        let mut typ_set: HashSet<ReachedType> = HashSet::default();
+         let mut typs: Vec<ReachedType> = Vec::new();
+         typ_set.insert(ReachedType::None);
+         let mut ft = |typ: &Typ| {
+@@ -754,8 +917,9 @@ pub fn prune_krate_for_module_or_krate(
+ {
+     assert!(module.is_some() != current_crate.is_some());
+ 
+-    let mut root_modules: HashSet<Path> = HashSet::new();
+-    let mut root_functions: HashSet<Fun> = HashSet::new();
++    let memo_on = prune_memo_enabled();
++    let mut root_modules: HashSet<Path> = HashSet::default();
++    let mut root_functions: HashSet<Fun> = HashSet::default();
+     if let Some(module) = &module {
+         root_modules.insert(module.clone());
+         if let Some(fun) = fun {
+@@ -780,12 +944,23 @@ pub fn prune_krate_for_module_or_krate(
+     } else {
+         unreachable!();
+     }
+-    let is_root_module = |module_path: &Path| root_modules.contains(module_path);
+-    let is_root_function = |function: &Function| root_functions.contains(&function.x.name);
++    // VERUS_PRUNE_LOCALSKIP: when every root function and module belongs to the
++    // current crate (checked here, exactly), an item of an imported crate can never
++    // be a root, so skip the hash lookup for the ~10k imported vstd items.
++    let local_skip = std::env::var_os("VERUS_PRUNE_LOCALSKIP").is_some()
++        && root_functions.iter().all(|f| !is_imported(&f.path, crate_name))
++        && root_modules.iter().all(|m| !is_imported(m, crate_name));
++    let is_root_module = |module_path: &Path| {
++        !(local_skip && is_imported(module_path, crate_name)) && root_modules.contains(module_path)
++    };
++    let is_root_function = |function: &Function| {
++        !(local_skip && is_imported(&function.x.name.path, crate_name))
++            && root_functions.contains(&function.x.name)
++    };
+ 
+     let mut state: State = Default::default();
+     if collect_monotyps {
+-        state.mono_abstract_datatypes = Some(HashSet::new());
++        state.mono_abstract_datatypes = Some(HashSet::default());
+     }
+     if collect_resolve_typs {
+         state.resolve_typs = Some(ResolvedTypeCollection::new(module.as_ref().unwrap(), &krate));
+@@ -840,8 +1015,9 @@ pub fn prune_krate_for_module_or_krate(
+         }
+     }
+ 
++    crate::fine_time::mark("pr_roots");
+     // Collect all functions that our module reveals:
+-    let mut revealed_functions: HashSet<Fun> = HashSet::new();
++    let mut revealed_functions: HashSet<Fun> = HashSet::default();
+     let mut assert_by_compute = false;
+     for f in &krate.functions {
+         if is_root_function(f) {
+@@ -865,6 +1041,7 @@ pub fn prune_krate_for_module_or_krate(
+             }
+         }
+     }
++    crate::fine_time::mark("pr_reveal_scan");
+     let reveal_group_set: HashSet<Fun> =
+         krate.reveal_groups.iter().map(|g| g.x.name.clone()).collect();
+     for f in &root_modules_reveal {
+@@ -884,6 +1061,7 @@ pub fn prune_krate_for_module_or_krate(
+         }
+     }
+ 
++    crate::fine_time::mark("pr_reveal_groups");
+     // Collect functions and datatypes,
+     // pruning all bodies and variants that are not visible to our module
+     let mut functions: Vec<Function> = Vec::new();
+@@ -931,6 +1109,7 @@ pub fn prune_krate_for_module_or_krate(
+             functions.push(Spanned::new(f.span.clone(), function));
+         }
+     }
++    crate::fine_time::mark("pr_functions_loop");
+     for d in &krate.datatypes {
+         match &d.x.owning_module {
+             Some(path) if is_root_module(path) => {
+@@ -954,18 +1133,19 @@ pub fn prune_krate_for_module_or_krate(
+         }
+     }
+ 
+-    let mut function_map: HashMap<Fun, Function> = HashMap::new();
+-    let mut reveal_group_map: HashMap<Fun, RevealGroup> = HashMap::new();
+-    let mut datatype_map: HashMap<Dt, Datatype> = HashMap::new();
+-    let mut trait_map: HashMap<Path, Trait> = HashMap::new();
+-    let mut assoc_type_impl_map: HashMap<AssocTypeGroup, Vec<AssocTypeImpl>> = HashMap::new();
+-    let mut trait_to_trait_impls: HashMap<TraitName, Vec<ImplName>> = HashMap::new();
+-    let mut typ_to_trait_impls: HashMap<ReachedType, Vec<ImplName>> = HashMap::new();
+-    let mut trait_impl_map: HashMap<ImplName, ReachTraitImpl> = HashMap::new();
+-    let mut method_map: HashMap<(ReachedType, Fun), Vec<Fun>> = HashMap::new();
+-    let mut fun_to_trigger_broadcasts: HashMap<Fun, Vec<Fun>> = HashMap::new();
+-    let mut typ_to_trigger_broadcasts: HashMap<ReachedType, Vec<Fun>> = HashMap::new();
+-    let mut fun_revealed_broadcast_map: HashMap<Fun, ReachBroadcastFunction> = HashMap::new();
++    crate::fine_time::mark("pr_datatypes_loop");
++    let mut function_map: HashMap<Fun, Function> = HashMap::default();
++    let mut reveal_group_map: HashMap<Fun, RevealGroup> = HashMap::default();
++    let mut datatype_map: HashMap<Dt, Datatype> = HashMap::default();
++    let mut trait_map: HashMap<Path, Trait> = HashMap::default();
++    let mut assoc_type_impl_map: HashMap<AssocTypeGroup, Vec<AssocTypeImpl>> = HashMap::default();
++    let mut trait_to_trait_impls: HashMap<TraitName, Vec<ImplName>> = HashMap::default();
++    let mut typ_to_trait_impls: HashMap<ReachedType, Vec<ImplName>> = HashMap::default();
++    let mut trait_impl_map: HashMap<ImplName, Arc<ReachTraitImpl>> = HashMap::default();
++    let mut method_map: HashMap<(ReachedType, Fun), Vec<Fun>> = HashMap::default();
++    let mut fun_to_trigger_broadcasts: HashMap<Fun, Vec<Fun>> = HashMap::default();
++    let mut typ_to_trigger_broadcasts: HashMap<ReachedType, Vec<Fun>> = HashMap::default();
++    let mut fun_revealed_broadcast_map: HashMap<Fun, ReachBroadcastFunction> = HashMap::default();
+     let mut assert_by_compute_seq_funs: Vec<Fun> = Vec::new();
+     for f in &functions {
+         function_map.insert(f.x.name.clone(), f.clone());
+@@ -980,7 +1160,7 @@ pub fn prune_krate_for_module_or_krate(
+             method_map.get_mut(&key).unwrap().push(f.x.name.clone());
+         }
+         if revealed_functions.contains(&f.x.name) {
+-            let reach_triggers = collect_broadcast_triggers(f);
++            let reach_triggers = collect_broadcast_triggers_memo(f, crate_name, memo_on);
+             for (trig_funs, trig_typs) in &reach_triggers {
+                 for term in trig_funs {
+                     fun_to_trigger_broadcasts
+@@ -1002,6 +1182,7 @@ pub fn prune_krate_for_module_or_krate(
+             assert_by_compute_seq_funs.push(f.x.name.clone());
+         }
+     }
++    crate::fine_time::mark("pr_function_map");
+     for f in &reveal_groups {
+         reveal_group_map.insert(f.x.name.clone(), f.clone());
+     }
+@@ -1012,41 +1193,69 @@ pub fn prune_krate_for_module_or_krate(
+         trait_map.insert(tr.x.name.clone(), tr.clone());
+     }
+ 
++    crate::fine_time::mark("pr_maps2");
+     for imp in krate.trait_impls.iter() {
+-        let mut bound_traits: Vec<TraitName> = Vec::new();
+-        let mut bound_types: Vec<ReachedType> = Vec::new();
+-        for bound in imp.x.typ_bounds.iter() {
+-            match &**bound {
+-                crate::ast::GenericBoundX::Trait(tid, typ_args) => {
+-                    match tid {
+-                        TraitId::Path(path) => {
+-                            bound_traits.push(path.clone());
++        let build = || {
++            let mut bound_traits: Vec<TraitName> = Vec::new();
++            let mut bound_types: Vec<ReachedType> = Vec::new();
++            for bound in imp.x.typ_bounds.iter() {
++                match &**bound {
++                    crate::ast::GenericBoundX::Trait(tid, typ_args) => {
++                        match tid {
++                            TraitId::Path(path) => {
++                                bound_traits.push(path.clone());
++                            }
++                            TraitId::Sized => {}
++                        }
++                        for t in typ_args.iter() {
++                            bound_types.push(typ_to_reached_type(t));
+                         }
+-                        TraitId::Sized => {}
+                     }
+-                    for t in typ_args.iter() {
+-                        bound_types.push(typ_to_reached_type(t));
++                    crate::ast::GenericBoundX::TypEquality(path, typ_args, _name, typ) => {
++                        bound_traits.push(path.clone());
++                        for t in typ_args.iter() {
++                            bound_types.push(typ_to_reached_type(t));
++                        }
++                        bound_types.push(typ_to_reached_type(typ));
+                     }
+-                }
+-                crate::ast::GenericBoundX::TypEquality(path, typ_args, _name, typ) => {
+-                    bound_traits.push(path.clone());
+-                    for t in typ_args.iter() {
++                    crate::ast::GenericBoundX::ConstTyp(t, s) => {
+                         bound_types.push(typ_to_reached_type(t));
++                        bound_types.push(typ_to_reached_type(s));
+                     }
+-                    bound_types.push(typ_to_reached_type(typ));
+-                }
+-                crate::ast::GenericBoundX::ConstTyp(t, s) => {
+-                    bound_types.push(typ_to_reached_type(t));
+-                    bound_types.push(typ_to_reached_type(s));
+                 }
+             }
+-        }
+-        let trait_impl = ReachTraitImpl {
+-            trait_impl: imp.clone(),
+-            bound_traits,
+-            bound_types,
+-            trait_typ_args: imp.x.trait_typ_args.iter().map(typ_to_reached_type).collect(),
++            let trait_impl = ReachTraitImpl {
++                trait_impl: imp.clone(),
++                bound_traits,
++                bound_types,
++                trait_typ_args: imp.x.trait_typ_args.iter().map(typ_to_reached_type).collect(),
++            };
++            Arc::new(trait_impl)
+         };
++        let trait_impl: Arc<ReachTraitImpl> =
++            if memo_on && is_imported(&imp.x.impl_path, crate_name) {
++                let key = Arc::as_ptr(imp) as usize;
++                let hit = IMPL_MEMO
++                    .lock()
++                    .unwrap()
++                    .get_or_insert_with(HashMap::default)
++                    .get(&key)
++                    .map(|x| x.1.clone());
++                match hit {
++                    Some(r) => r,
++                    None => {
++                        let r = build();
++                        IMPL_MEMO
++                            .lock()
++                            .unwrap()
++                            .get_or_insert_with(HashMap::default)
++                            .insert(key, (imp.clone(), r.clone()));
++                        r
++                    }
++                }
++            } else {
++                build()
++            };
+         if !trait_to_trait_impls.contains_key(&imp.x.trait_path) {
+             trait_to_trait_impls.insert(imp.x.trait_path.clone(), Vec::new());
+         }
+@@ -1061,6 +1270,7 @@ pub fn prune_krate_for_module_or_krate(
+         trait_impl_map.insert(imp.x.impl_path.clone(), trait_impl);
+     }
+ 
++    crate::fine_time::mark("pr_trait_impls");
+     for a in &krate.assoc_type_impls {
+         let key = a.x.prune_name();
+         if !assoc_type_impl_map.contains_key(&key) {
+@@ -1087,8 +1297,10 @@ pub fn prune_krate_for_module_or_krate(
+         assert_by_compute,
+         assert_by_compute_seq_funs,
+     };
++    crate::fine_time::mark("pr_ctxt");
+     traverse_reachable(&ctxt, &mut state);
+ 
++    crate::fine_time::mark("pr_traverse");
+     for tr in krate.traits.iter() {
+         let traitx = tr.x.clone();
+         let assoc_typs = traitx
+@@ -1169,6 +1381,7 @@ pub fn prune_krate_for_module_or_krate(
+         path_as_rust_names: krate.path_as_rust_names.clone(),
+         arch: krate.arch.clone(),
+     };
++    crate::fine_time::mark("pr_filter");
+     let mut spec_fn_types: Vec<usize> = state.spec_fn_types.into_iter().collect();
+     spec_fn_types.sort();
+     let mut fndef_types: Vec<Fun> = state.fndef_types.into_iter().collect();
+diff --git a/source/rust_verify/src/fine_time.rs b/source/rust_verify/src/fine_time.rs
+new file mode 100644
+index 000000000..65bfc0db1
+--- /dev/null
++++ b/source/rust_verify/src/fine_time.rs
+@@ -0,0 +1 @@
++pub use vir::fine_time::*;
+diff --git a/source/vir/src/fine_time.rs b/source/vir/src/fine_time.rs
+new file mode 100644
+index 000000000..5fc9d87e6
+--- /dev/null
++++ b/source/vir/src/fine_time.rs
+@@ -0,0 +1,31 @@
++//! Optional fine-grained phase timing (env VERUS_FINE_TIMING): prints
++//! "FINE <label> <ms since previous mark>" to stderr.
++use std::sync::Mutex;
++use std::time::Instant;
++
++static LAST: Mutex<Option<Instant>> = Mutex::new(None);
++
++pub fn enabled() -> bool {
++    std::env::var_os("VERUS_FINE_TIMING").is_some()
++}
++
++pub fn mark(label: &str) {
++    if !enabled() {
++        return;
++    }
++    let now = Instant::now();
++    let mut l = LAST.lock().unwrap();
++    let abs = std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .map(|d| d.as_micros())
++        .unwrap_or(0);
++    match *l {
++        Some(t) => eprintln!("FINE {} {:.3} {}", label, (now - t).as_secs_f64() * 1e3, abs),
++        None => eprintln!("FINE {} start {}", label, abs),
++    }
++    *l = Some(now);
++}
++
++pub fn reset() {
++    *LAST.lock().unwrap() = None;
++}
