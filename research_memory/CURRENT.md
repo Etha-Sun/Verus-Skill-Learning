@@ -31,6 +31,35 @@ external PRs or publishing of the Verus patch; commit on own branch
 (feat/verus-speed-20261123) in few planned commits. Plan:
 verus-speed/RESEARCH_PLAN.md.
 
+## Aggressive speed round: resident verifier, classic attribution, skill e2e (2026-12-06)
+
+Branch feat/aggressive-speed-20261206; full log `verus-speed/STATE_20261206.md`,
+classic ideas `verus-speed/CLASSIC_IDEAS_20261206.md`, per-task carrier table
+`verus-speed/CLASSIC_ATTRIBUTION_20261206.md`. Outputs under
+verus-skill-runs/aggressive-speed-20261206 (not committed).
+- Verifier speed (episode A/B replay of real agent calls, 0 verdict
+  mismatches in every arm): resident `rust_verify --internal-serve` + sentinel
+  + lifetime memo + overlap erase + resident Z3: all calls median 0.563x,
+  sum 0.714x; light calls 261 -> 82 ms. Prune FxHash 0.968x paired, LOCALSKIP
+  0.985x; light call now ~64-85 ms, dominated by rustc front end (16 ms),
+  rust_to_vir (10), prune (~14). SMT < 1 ms on light calls. Target-only
+  verification: no gain on heavy tasks (E14). Persistent prune index not done.
+- Audit: no agent episode read the second user home; no result flagged.
+- Classic attribution (21 dev heavy tasks): hide-only 0.660x, non-LLM e4
+  pipeline 0.493x (hide 47% of log-gain, assert-prune 29%, arm-prune 11%,
+  lemma-prune 7%, conjunct 4%, VC-split 2%). LLM evolution wins only via lemma
+  extraction with narrow requires + explicit lemma call instead of broadcast;
+  e4 on top of evolution 0.276x (12 tasks, verify_proof 12/12).
+- Exec skill e2e (DeepSeek V4 Pro via Codex, bwrap sandbox): negative. Dev
+  16 tasks x 3 repeats: solved base 30/48 vs exec 27/48, tokens per solved
+  3.07M vs 2.89M (agents keep reading with sed). Held-out (10 tasks, 1
+  repeat): 6/10 vs 5/10, 34.0M vs 34.9M tokens. No-LLM post_optimize on
+  solved proofs: dev base 0.67x, exec 0.61x proof cost, 57/57 verify_proof.
+  Held-out post: base 0.889x (n=6), exec 0.564x (n=5), 11/11 verify_proof.
+- Spend $33.54 this round (DeepSeek). Next: skill must replace reading
+  (outline-only workspace), mechanical "extract case lemma" and
+  "broadcast -> explicit call" operators, persistent prune index.
+
 ## Verus speed study: baseline, batching, fail-fast flags (2026-11-22)
 
 User asked to learn from AXLE (arXiv 2606.26442) and speed up Verus. AXLE's
