@@ -449,6 +449,47 @@ def build_min_materials(sup: dict) -> tuple[Path, Path]:
     return mind, rawd
 
 
+def learning_reps(ad: Path) -> int:
+    """First of two fresh rep numbers for one learning evaluation (idempotent per arm dir).
+    Reps 10..99 belong to the learning loop (0/1: baseline G0; >= 100: stage-3 groups)."""
+    f = ad / "learning_reps.json"
+    if f.exists():
+        return jload(f)["b0"]
+    with (RUN / "learning_reps.lock").open("a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        c = jload(RUN / "learning_reps.json", {"next": 10})
+        b0 = c["next"]
+        if b0 + 1 >= 100:
+            raise RuntimeError("learning-loop reps exhausted (10..99)")
+        jdump(RUN / "learning_reps.json", {"next": b0 + 2})
+    jdump(f, {"b0": b0})
+    return b0
+
+
+def paired_episodes(cand: Path, inc: Path, keys: list[tuple[str, int]], log_dir: Path, label: str,
+                    cap: float) -> tuple[dict, dict]:
+    """Candidate and incumbent episodes of the same (task, rep) keys, interleaved in one pool
+    (one proxy, the same time window), both fresh. Decision 30 (2026-12-07): the episode budget
+    is wall-clock and DeepSeek is ~30% slower at peak (baseline G0: 56 vs 79 output tok/s; the
+    screen solved 5/12 off-peak, 2/12 at peak), so a cached incumbent from another window is
+    not a fair pair."""
+    outs = {cand: RUN / "episodes" / cand.name, inc: RUN / "episodes" / inc.name}
+    tids = sorted({t for t, _ in keys})
+    reps = sorted({rep for _, rep in keys})
+    for c, o in outs.items():
+        batch.prepare_out(c, tids, reps, o, budget=1200, model="deepseek-v4-pro", effort="max", label=label)
+    jobs = [(c, outs[c], t, rep) for t, rep in keys for c in (cand, inc)]
+    res = batch.run_jobs(jobs, log_dir, workers=8, budget=1200, model="deepseek-v4-pro", effort="max",
+                         label=label, cap_usd=cap)
+    why = "spend cap" if res.stopped else "not run"
+    by = {c: [x for x in res if x.get("config") == c.name] for c in (cand, inc)}
+    out = []
+    for c in (cand, inc):
+        d = le.keyed(by[c], tids, reps, why)
+        out.append({k: v for k, v in d.items() if k in set(keys)})
+    return out[0], out[1]
+
+
 def eval_learning(wt: Path, ad: Path, r: int, arm: str, start: dict) -> dict:
     if not start["inc_learning"].get("config"):
         return {"keep": False, "gain": 0.0, "refused": start["inc_learning"].get("pending", "no learning incumbent")}
@@ -470,19 +511,20 @@ def eval_learning(wt: Path, ad: Path, r: int, arm: str, start: dict) -> dict:
     inc_cfg = Path(start["inc_learning"]["config"])
     # the learning change is compared under the incumbent's pipeline (verifier/, superopt/)
     cfg = le.config_dir(le.compose(wt, learned if learned.exists() else None, ad / "composed", pipeline_from=inc_cfg))
+    if cfg.name == inc_cfg.name:
+        return {"keep": False, "gain": 0.0, "refused": "candidate solver config identical to the incumbent's"}
     s = tasks.splits()
     screen = jload(RUN / "screen.json")["screen"]
     rest = [t for t in s["E"] if t not in screen]
-    a_c = le.episodes(cfg, screen, [0], f"r{r} {arm} learning screen A", cap)
-    a_i = le.episodes(inc_cfg, screen, [0], "incumbent screen A (cached)", cap)
+    b0 = learning_reps(ad)
+    pl = RUN / "episodes" / "_paired" / f"r{r:03d}_{arm}"
+    a_c, a_i = paired_episodes(cfg, inc_cfg, [(t, b0) for t in screen], pl / "A", f"r{r} {arm} learning screen A", cap)
     ca = le.compare(a_c, a_i)
-    res = {"config": str(cfg), "incumbent": str(inc_cfg), "learn": info, "stage_a": ca}
+    res = {"config": str(cfg), "incumbent": str(inc_cfg), "learn": info, "reps": [b0, b0 + 1], "stage_a": ca}
     if not le.promising(ca):
         return {**res, "keep": False, "gain": 0.0}
-    b_c = le.episodes(cfg, rest, [0], f"r{r} {arm} learning confirm B", cap)
-    b_c.update(le.episodes(cfg, screen, [1], f"r{r} {arm} learning confirm B rep1", cap))
-    b_i = le.episodes(inc_cfg, rest, [0], "incumbent B (cached)", cap)
-    b_i.update(le.episodes(inc_cfg, screen, [1], "incumbent B rep1", cap))
+    b_c, b_i = paired_episodes(cfg, inc_cfg, [(t, b0) for t in rest] + [(t, b0 + 1) for t in screen], pl / "B",
+                               f"r{r} {arm} learning confirm B", cap)
     call = le.compare({**a_c, **b_c}, {**a_i, **b_i})
     k = le.keep(call)
     res.update(stage_ab=call, keep=k, gain=round(call["delta_solved"] / max(1, call["pairs"]), 4) if k else 0.0)
