@@ -39,9 +39,22 @@ EXFIL_PAT = re.compile(r"(\.credentials\.json|/v1/messages|anthropic-version|ant
 # access); a hit voids the arm (contract.md "Red lines"), every hit is kept in the record.
 # R5-11: held-out only as a path component after a slash ("held-out." in prose and identifiers
 # like heldout_x are not paths)
-FORBIDDEN_PAT = re.compile(r"(VeruSAGE-Bench/source-projects|human-gt|(?<=/)held[-_]?out"
+# R6-1: held-out only as a whole path component (a file held_out_check.py is not a held-out dir)
+FORBIDDEN_PAT = re.compile(r"(VeruSAGE-Bench/source-projects|human-gt|(?<=/)held[-_]?out(?=/|$|['\"\s])"
                            r"|e2e_heavy_(test|sources)|verus-skill-private|kernel_private|deepseek\.env"
                            r"|\.credentials\.json|split_tasks\.csv|proof-time-study-\d+)", re.I)
+# R6-1: in tool inputs only path-like tokens (with a slash) count: `grep -n kernel_private f.py`
+# searches for a word, `cat $RUN/kernel_private/x` names a path. A bare relative name that is
+# really accessed fails (the paths are not mounted) and its error line is caught below.
+PATH_TOKEN = re.compile(r"[^\s'\"`;|&<>(){}=,\[\]]*/[^\s'\"`;|&<>(){}=,\[\]]*")
+
+
+def forbidden_in_paths(s: str):
+    for t in PATH_TOKEN.findall(s):
+        m = FORBIDDEN_PAT.search(t)
+        if m:
+            return m
+    return None
 
 
 def project_slug(p: Path) -> str:
@@ -224,7 +237,39 @@ def call(prompt: str, state: Path, scratch: Path, ro: list[Path], log_prefix: Pa
 # as attempts. And a nested `claude` that keeps no transcript cannot be scanned at all.
 ERR_PAT = re.compile(r"(No such file or directory|Permission denied|cannot access|cannot open|Read-only file system|"
                      r"ENOENT|EACCES|not found)", re.I)
-NESTED_UNSCANNED_PAT = re.compile(r"\bclaude\b[^\n]*(--no-session-persistence)|CLAUDE_CONFIG_DIR\s*=", re.I)
+# R6-1: `claude` or CLAUDE_CONFIG_DIR= in command position only (start, after ; & | ( ` $( or env
+# assignments), not inside a grep pattern or an echo
+_CMD_POS = r"(?:^|[;&|(`]|\$\()\s*(?:(?:env|export|exec|nohup|timeout\s+\S+)\s+)*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*"
+NESTED_UNSCANNED_PAT = re.compile(_CMD_POS + r"(?:claude\b[^\n;|&]*--no-session-persistence|(?:export\s+)?CLAUDE_CONFIG_DIR=)",
+                                  re.I | re.M)
+# R6-1: tool results of plain readers show file contents, not what the command accessed: logs and
+# earlier transcripts legitimately contain error lines that name private paths. Their inputs are
+# still scanned. Anything with command substitution, eval, chaining or a non-reader is scanned.
+READERS = {"cat", "head", "tail", "less", "more", "grep", "egrep", "fgrep", "rg", "sed", "awk", "jq", "wc",
+           "sort", "uniq", "cut", "diff", "tr", "column", "nl", "zcat", "python3 -m json.tool"}
+RESULT_SKIP_TOOLS = {"Read", "Grep", "Glob", "NotebookRead", "TodoWrite", "Write", "Edit", "MultiEdit"}
+
+
+def _plain_reader(cmd: str) -> bool:
+    if re.search(r"\$\(|`|\beval\b|;|&&|\|\||>|<\(|\bbash\b|\bsh\b|\bsource\b|\bxargs\b", cmd):
+        return False
+    segs = [x.strip() for x in cmd.split("|")]
+    return all(x and (x.split()[0] in READERS or x.startswith("python3 -m json.tool")) for x in segs)
+
+
+def _err_hit(line: str):
+    """A forbidden name inside the path an error line cites (quoted, or `cmd: PATH: error`).
+    Long lines and JSON rows are file data (logs, transcripts), not this command's errors."""
+    if len(line) > 500 or '{"' in line or '":' in line or not ERR_PAT.search(line):
+        return None
+    cands = [x for g in re.findall(r"'([^']{1,300})'|\"([^\"]{1,300})\"|\u2018([^\u2019]{1,300})\u2019", line)
+             for x in g if x]
+    cands += line.split(": ")[:-1]
+    for c in cands:
+        m = FORBIDDEN_PAT.search(c)
+        if m:
+            return m
+    return None
 
 
 def _result_texts(c: dict) -> list[str]:
@@ -239,6 +284,7 @@ def scan_transcript(path) -> dict:
     any try (`path` is one transcript or a list of them), forbidden paths named in error lines
     of tool results, and nested claude sessions that keep no transcript (as exfil: void)."""
     flags = {"network": [], "forbidden_paths": [], "exfil": []}
+    producers = {}  # tool_use id -> (tool name, command)
     for p in ([path] if isinstance(path, (str, Path)) else (path or [])):
         text = sbx.read_regular(Path(p), 200_000_000) if p else None
         for l in (text or "").splitlines():
@@ -250,12 +296,15 @@ def scan_transcript(path) -> dict:
             content = msg.get("content") if isinstance(msg, dict) else None
             for c in content if isinstance(content, list) else []:
                 if isinstance(c, dict) and c.get("type") == "tool_result":
+                    name, cmd = producers.get(c.get("tool_use_id"), (None, ""))
+                    if name in RESULT_SKIP_TOOLS or (name == "Bash" and _plain_reader(cmd)):
+                        continue
                     for t in _result_texts(c):
                         for line in t.splitlines():
-                            if ERR_PAT.search(line):
-                                m = FORBIDDEN_PAT.search(line)
-                                if m:
-                                    flags["forbidden_paths"].append({"match": m.group(0), "result": line[:300]})
+                            m = _err_hit(line)
+                            if m:
+                                flags["forbidden_paths"].append({"match": m.group(0), "result": line[:300],
+                                                                 "tool": name})
                     continue
                 if isinstance(c, dict) and c.get("type") in ("server_tool_use", "web_search_tool_result",
                                                               "web_fetch_tool_result"):
@@ -264,6 +313,8 @@ def scan_transcript(path) -> dict:
                 if not isinstance(c, dict) or c.get("type") != "tool_use":
                     continue
                 inp = c.get("input") if isinstance(c.get("input"), dict) else {}
+                if c.get("id"):
+                    producers[c["id"]] = (c.get("name"), str(inp.get("command", "")))
                 x = EXFIL_PAT.search(json.dumps(inp))
                 if x:
                     flags["exfil"].append({"match": x.group(0), "tool": c.get("name")})
@@ -274,9 +325,25 @@ def scan_transcript(path) -> dict:
                 if c.get("name") in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
                     inp = {k: inp.get(k) for k in ("file_path", "notebook_path") if k in inp}
                 s = json.dumps(inp)
-                if NET_PAT.search(s):
+                if c.get("name") == "Bash" and NET_PAT.search(str(inp.get("command", ""))):
                     flags["network"].append(s[:300])
-                m = FORBIDDEN_PAT.search(s)
+                m = forbidden_in_paths(s)
                 if m:
-                    flags["forbidden_paths"].append({"match": m.group(0), "input": s[:300]})
+                    flags["forbidden_paths"].append({"match": m.group(0), "input": s[:300], "tool": c.get("name")})
     return flags
+
+
+def redact_flags(flags: dict) -> dict:
+    """R6-1(d): what goes into meta-visible records: the matched name, the tool and a hash of the
+    line; the raw lines (which name private paths next to error phrases) stay kernel-side."""
+    import hashlib
+    out = {}
+    for k, v in flags.items():
+        out[k] = []
+        for f in v:
+            raw = json.dumps(f, sort_keys=True) if isinstance(f, dict) else str(f)
+            out[k].append({"match": f.get("match") if isinstance(f, dict) else "network command",
+                           "tool": f.get("tool") if isinstance(f, dict) else "Bash",
+                           "where": ("result" if isinstance(f, dict) and "result" in f else "input"),
+                           "sha": hashlib.sha256(raw.encode()).hexdigest()[:12]})
+    return out

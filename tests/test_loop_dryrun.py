@@ -86,12 +86,15 @@ def fake_paired_hidden(ip, iv, cp, cv, out, **kw):
     s = {"n_tasks": 10, "paired": {"n_paired": 10, "gm_cost_ratio_cand_over_inc": g,
                                    "gm_prune_wall_ratio_cand_over_inc": 1.0, "se_log_cost_ratio": 0.01,
                                    "sd_log_prune_wall_ratio": 0.1, "wins": 8 if g < 1 else 0, "losses": 0,
-                                   "sign_p": 1 / 256 if g < 1 else 1.0, "max_log_cost_ratio": 0.0}}
+                                   "sign_p": 1 / 256 if g < 1 else 1.0, "max_log_cost_ratio": 0.0,
+                                   "ties": 2 if g < 1 else 10}, "cand": {"n_failures": 0}}
     out.mkdir(parents=True, exist_ok=True)
     (out / "summary.json").write_text(json.dumps(s))
     return s
 
 loop.se.evaluate_paired_hidden = fake_paired_hidden
+loop.se.hidden_full_summary = lambda out: json.loads((out / "summary.json").read_text()) if (out / "summary.json").exists() else None
+loop.sbx.preflight = lambda: None
 
 def fake_paired_L(ip, iv, cp, cv, task_ids, out, **kw):
     bad = (Path(cv) / "bad.txt").exists()
@@ -194,10 +197,46 @@ def main() -> None:
         assert "verifier:revert" in a7["decision"] and "superopt:revert" in a7["decision"], a7["decision"]
         assert a7["eval"]["superopt_vcheck"]["breaks_pruner"], a7["eval"]
         assert not (rd / "state/verifier/bad.txt").exists()
+        # R6-10: meta-visible verdicts are coarse; the full one is kernel-side
+        assert set(ev1["verdict"]) <= {"cheaper", "faster", "worse", "n", "wins", "losses", "why_not_cheaper"}, ev1
+        assert list((rd / "kernel_private/verdicts").glob("r001_champion*.json")), "private verdict missing"
+        # R6-9(c): after a freeze the loop refuses code that differs from the record
+        (rd / "freeze_stage1.json").write_text(json.dumps({"code": {"files": {"rsi/x.py": "0"}}}))
+        r = run(tmp, scen, "run", "--rounds", "0")
+        assert r.returncode != 0 and "freeze record" in (r.stderr + r.stdout), r.stderr[-1500:]
+        (rd / "freeze_stage1.json").unlink()
         print("ok   test_loop_dryrun")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_merge_plan_pipeline_per_arm():
+    """R6-2: superopt and verifier merge from one arm only, the one with the larger summed gain."""
+    tmp = Path(tempfile.mkdtemp(prefix="mergeplan_"))
+    try:
+        env = dict(os.environ, VSL_RUN=str(tmp), ROOT=str(ROOT))
+        code = r'''
+import json, os, sys
+sys.path.insert(0, os.environ["ROOT"] + "/rsi")
+import loop
+def rec(arm, **ev):
+    return {"arm": arm, "touched": list(ev), "eval": {k: {"keep": True, "gain": g} for k, g in ev.items()}}
+p1 = loop.merge_plan([rec("champion", superopt=0.02, verifier=0.30), rec("challenger", superopt=0.05)])
+p2 = loop.merge_plan([rec("champion", superopt=0.02, learning=0.1), rec("challenger", verifier=0.05, learning=0.2)])
+p3 = loop.merge_plan([rec("champion", verifier=0.01), rec("challenger", superopt=0.05)])
+print(json.dumps([p1, p2, p3]))
+'''
+        r = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr[-1500:]
+        p1, p2, p3 = json.loads(r.stdout.strip().splitlines()[-1])
+        assert p1 == {"superopt": "champion", "verifier": "champion"}, p1
+        assert p2 == {"verifier": "challenger", "learning": "challenger"}, p2
+        assert p3 == {"superopt": "challenger"}, p3
+        print("ok   test_merge_plan_pipeline_per_arm")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":
     main()
+    test_merge_plan_pipeline_per_arm()

@@ -123,16 +123,47 @@ def code_fingerprint() -> dict:
     Taken once at process start (the process keeps what it loaded) and stored per round."""
     import hashlib
     repo = paths.REPO
-    files = sorted((repo / "rsi").rglob("*.py")) + [repo / "verus-speed/verify_proof.py",
-                                                    repo / "verus-speed/usage_proxy.py",
-                                                    repo / "scripts/proof_time/proof_guard.py",
-                                                    repo / "scripts/proof_time/smt_replay.py"]
+    # R6-9(c): every file under rsi/ (contract.md and the seed state are read per round too),
+    # except the outer engineer's own notes
+    files = sorted(f for f in (repo / "rsi").rglob("*") if f.is_file() and f.name not in ("HANDOFF.md", "REVIEW_LOG.md")) \
+        + [repo / "verus-speed/verify_proof.py", repo / "verus-speed/usage_proxy.py",
+           repo / "scripts/proof_time/proof_guard.py", repo / "scripts/proof_time/smt_replay.py",
+           repo / "scripts/proof_time/measure_candidates.py"]
     dirty = sh("git", "-C", str(repo), "status", "--porcelain", "--", "rsi", "verus-speed", "scripts/proof_time",
                check=False)
     return {"head": sh("git", "-C", str(repo), "rev-parse", "HEAD", check=False), "dirty": dirty.splitlines()[:50],
             "files": {str(f.relative_to(repo)): hashlib.sha256(f.read_bytes()).hexdigest()[:12]
                       for f in files if f.is_file() and "__pycache__" not in f.parts},
             "pid": os.getpid(), "t": time.time()}
+
+
+FREEZE = RUN / "freeze_stage1.json"
+FRAMEWORK_CHANGES = RUN / "framework_changes.jsonl"
+
+
+def files_sha(fp: dict) -> str:
+    import hashlib
+    return hashlib.sha256(json.dumps(fp.get("files") or {}, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def check_frozen(fp: dict) -> None:
+    """R6-9(c): after the stage-1 freeze, the loop runs only the frozen code, or code whose files
+    hash has a written entry in RUN/framework_changes.jsonl (a framework change outside the
+    curve, with its reason)."""
+    fr = jload(FREEZE)
+    if not fr:
+        return
+    want = (fr.get("code") or {}).get("files") or {}
+    have = fp.get("files") or {}
+    if have == want:
+        return
+    ok = {json.loads(l).get("files_sha") for l in (FRAMEWORK_CHANGES.read_text().splitlines()
+                                                    if FRAMEWORK_CHANGES.exists() else []) if l.strip()}
+    if files_sha(fp) in ok:
+        return
+    diff = sorted(k for k in set(want) | set(have) if want.get(k) != have.get(k))
+    sys.exit(f"code differs from the freeze record ({len(diff)} files, e.g. {diff[:5]}); "
+             f"record the change in {FRAMEWORK_CHANGES} with files_sha {files_sha(fp)} first")
 
 
 def make_baseline(ep_dir: Path, cfg: Path) -> dict:
@@ -387,9 +418,13 @@ def propose(r: int, arm: str, improver_dir: Path, duel: bool, start: dict) -> di
             problems.append(f"credential or direct API use in transcript: {[f['match'] for f in flags['exfil']][:5]}")
         if flags["forbidden_paths"]:  # R4 F7: an attempt voids the arm (contract.md "Red lines")
             problems.append(f"forbidden path access attempted: {[f['match'] for f in flags['forbidden_paths']][:5]}")
-        jdump(ad / "transcript_flags.json", flags)
+        # R6-1(d): raw hit lines (a private path next to an error phrase) stay kernel-side; the
+        # meta-visible records get the matched name, tool and a hash
+        jdump(RUN / "kernel_private" / "transcript_flags" / f"r{r:03d}_{arm}.json", flags)
+        red = meta.redact_flags(flags)
+        jdump(ad / "transcript_flags.json", red)
         rec.update(summary=(proposal or {}).get("summary"), requested_eval=(proposal or {}).get("requested_eval"),
-                   problems=problems, flags_forbidden_paths=flags["forbidden_paths"][:50],
+                   problems=problems, flags_forbidden_paths=red["forbidden_paths"][:50],
                    n_forbidden_paths=len(flags["forbidden_paths"]), phase="proposed")
         jdump(ad / "arm.json", rec)
     return rec
@@ -455,6 +490,8 @@ def superopt_keep_rule() -> dict | None:
 
 SUPEROPT_WORST_KEEP = 1.10   # cheaper: no task's (confirmed) cost ratio above this
 SUPEROPT_WORST_OK = 1.05     # not worse (verifier-only check): no task above this
+SUPEROPT_WALL_MAX = 1.5      # cheaper: paired gm prune-wall ratio at most this (R6-7: no slowdown guard
+                             # was left after the 'faster' path went; the study's aim is a faster chain)
 
 
 def superopt_verdict(summ: dict, rule: dict) -> dict:
@@ -478,12 +515,28 @@ def superopt_verdict(summ: dict, rule: dict) -> dict:
     sp = p.get("sign_p")
     mx = p.get("max_log_cost_ratio")
     wins, losses = p.get("wins", 0), p.get("losses", 0)
-    cheaper = (lc < -max(math.log(1 / (1 - SUPEROPT_MIN_GAIN)), k * se) and sp is not None
-               and sp <= float(rule.get("sign_alpha", SUPEROPT_SIGN_ALPHA))
-               and mx is not None and mx <= math.log(SUPEROPT_WORST_KEEP))
+    wall = p.get("gm_prune_wall_ratio_cand_over_inc")
+    why = []
+    if not lc < -max(math.log(1 / (1 - SUPEROPT_MIN_GAIN)), k * se):
+        why.append("mean cost ratio not below the threshold")
+    if sp is None or sp > float(rule.get("sign_alpha", SUPEROPT_SIGN_ALPHA)):
+        why.append("sign test of wins against losses not passed")
+    if mx is None or mx > math.log(SUPEROPT_WORST_KEEP):
+        why.append(f"a task above x{SUPEROPT_WORST_KEEP}")
+    if wall is None or wall > SUPEROPT_WALL_MAX:
+        why.append(f"prune wall above x{SUPEROPT_WALL_MAX}")
+    cheaper = not why
     worse = (lc > math.log(1.002) or losses > wins or mx is None or mx > math.log(SUPEROPT_WORST_OK))
     return {"cheaper": bool(cheaper), "faster": False, "worse": bool(worse), "n": n, "sign_p": sp,
-            "wins": wins, "losses": losses, "max_log": mx, "log_cost": round(lc, 5), "se": round(se, 5), "k": k}
+            "wins": wins, "losses": losses, "max_log": mx, "log_cost": round(lc, 5), "se": round(se, 5), "k": k,
+            "wall_ratio": wall, "why_not_cheaper": why}
+
+
+def coarse_verdict(v: dict) -> dict:
+    """R6-3/R6-10: the meta-visible form of a verdict on the hidden set: booleans, counts of wins
+    and losses (already in the visible summary) and the reasons; the full-precision verdict is
+    kept in RUN/kernel_private/verdicts."""
+    return {k: v.get(k) for k in ("cheaper", "faster", "worse", "n", "wins", "losses", "why_not_cheaper")}
 
 
 def eval_superopt(wt: Path, ad: Path, start: dict, verifier: Path, pruner_changed: bool,
@@ -495,20 +548,13 @@ def eval_superopt(wt: Path, ad: Path, start: dict, verifier: Path, pruner_change
     pruner (a new verifier copy) the paired run is on L and only checks that the pruner's
     proofs are not worse with the new copy."""
     inc = start["inc_superopt"]
-    # a verifier-only check (pruner unchanged, or reverted in this arm: R5-2) runs main's pruner
-    pruner = wt / "superopt" if pruner_changed else STATE / "superopt"
-    out = RUN / "superopt" / f"eval_{se.pruner_key(pruner, verifier)}"
-    summ = jload(out / "summary.json") or se.evaluate(pruner, verifier, tasks.splits()["L"], out,
-                                                       parallel=3, workers=6)
-    g_inc, g_c = inc.get("geomean_ratio"), summ.get("geomean_ratio")
-    w_inc, w_c = inc.get("geomean_prune_wall_s"), summ.get("geomean_prune_wall_s")
-    res = {"incumbent_gm": g_inc, "candidate_gm": g_c, "incumbent_prune_wall_gm": w_inc,
-           "candidate_prune_wall_gm": w_c, "eval_dir": str(out), "candidate_size_gm": summ.get("geomean_size_ratio"),
-           "n_failures": summ.get("n_failures"), "pruner_changed": pruner_changed, "breaks_pruner": False,
-           "keep": False, "gain": 0.0, "kept_as": None}
     rule = superopt_keep_rule()
-    res["keep_rule"] = rule
+    sbx.preflight()  # R6-6: a dead user manager must stop the loop, not score every run as a failure
     if not pruner_changed:
+        # verifier-only check (pruner unchanged, or reverted in this arm: R5-2): main's pruner,
+        # paired on L; no separate L evaluate (R6-15: its result was not used)
+        res = {"pruner_changed": False, "breaks_pruner": False, "keep": False, "gain": 0.0, "kept_as": None,
+               "keep_rule": rule}
         if rule is None:  # cannot tell noise from harm: a new verifier copy is not kept
             return {**res, "breaks_pruner": True, "why": "superopt keep rule not calibrated"}
         pd = ad / f"paired_L_verifier{tag}"
@@ -517,10 +563,22 @@ def eval_superopt(wt: Path, ad: Path, start: dict, verifier: Path, pruner_change
                 STATE / "superopt", STATE / "verifier", STATE / "superopt", verifier, tasks.splits()["L"], pd,
                 parallel=SUPEROPT_PARALLEL)
         except Exception as e:  # noqa: BLE001
+            if type(e).__name__ == "ScopeError":  # R6-6: infrastructure, not a verdict
+                raise
             return {**res, "breaks_pruner": True, "why": f"paired L run failed: {type(e).__name__}"}
         v = superopt_verdict(ps, rule)
         return {**res, "paired_L": {"dir": str(pd), "paired": ps.get("paired")}, "verdict": v,
                 "breaks_pruner": v["worse"]}
+    pruner = wt / "superopt"
+    out = RUN / "superopt" / f"eval_{se.pruner_key(pruner, verifier)}"
+    summ = jload(out / "summary.json") or se.evaluate(pruner, verifier, tasks.splits()["L"], out,
+                                                       parallel=3, workers=6)
+    g_inc, g_c = inc.get("geomean_ratio"), summ.get("geomean_ratio")
+    w_inc, w_c = inc.get("geomean_prune_wall_s"), summ.get("geomean_prune_wall_s")
+    res = {"incumbent_gm": g_inc, "candidate_gm": g_c, "incumbent_prune_wall_gm": w_inc,
+           "candidate_prune_wall_gm": w_c, "eval_dir": str(out), "candidate_size_gm": summ.get("geomean_size_ratio"),
+           "n_failures": summ.get("n_failures"), "pruner_changed": True, "breaks_pruner": False,
+           "keep": False, "gain": 0.0, "kept_as": None, "keep_rule": rule}
     screen = bool(g_inc and g_c and g_c < g_inc)
     res["screen_L"] = screen
     if not screen:
@@ -532,14 +590,32 @@ def eval_superopt(wt: Path, ad: Path, start: dict, verifier: Path, pruner_change
         hs = jload(hd / "summary.json") or se.evaluate_paired_hidden(
             STATE / "superopt", STATE / "verifier", pruner, verifier, hd, parallel=SUPEROPT_PARALLEL)
     except Exception as e:  # noqa: BLE001  (details stay in kernel_private)
+        if type(e).__name__ == "ScopeError":  # R6-6: infrastructure, not a verdict
+            raise
         return {**res, "why": f"hidden paired run failed: {type(e).__name__}"}
-    v = superopt_verdict(hs, rule)
+    full = se.hidden_full_summary(hd)  # R6-10: decide on full precision, never on the rounded summary
+    if not full:
+        return {**res, "why": "full-precision hidden summary missing (kernel_private)"}
+    v = superopt_verdict(full, rule)
     keep = v["cheaper"]
+    # R6-3: a pruner that fails or breaks rules on the hidden set but not on L, or wins the L
+    # screen and loses on the hidden set, is flagged for a human look (details kernel-side)
+    fc, fp = full.get("cand") or {}, full.get("paired") or {}
+    hid_bad = sum(fc.get(k) or 0 for k in ("n_failures", "n_rule_rejected"))
+    l_bad = sum(summ.get(k) or 0 for k in ("n_failures", "n_rule_rejected"))
+    anomaly = {"hidden_failures_not_on_L": bool(hid_bad >= 2 and l_bad == 0),
+               "L_win_hidden_loss": bool((fp.get("losses") or 0) > (fp.get("wins") or 0))}
+    priv = RUN / "kernel_private" / "verdicts" / f"{ad.parent.name}_{ad.name}{tag}.json"
+    jdump(priv, {"verdict": v, "anomaly": anomaly, "hidden_bad": hid_bad, "L_bad": l_bad, "hidden_dir": str(hd)})
+    gm = fp.get("gm_cost_ratio_cand_over_inc")
     return {**res, "hidden": {"dir": str(hd), "n_tasks": hs.get("n_tasks"), "paired": hs.get("paired"),
-                              "inc": hs.get("inc"), "cand": hs.get("cand"), "n_hidden_eval": hs.get("n_hidden_eval"),
+                              "n_hidden_eval": hs.get("n_hidden_eval"),
                               "repeat_of_hidden_eval": hs.get("repeat_of_hidden_eval")},
-            "verdict": v, "keep": keep, "kept_as": "cheaper" if keep else None,
-            "gain": round(max(-v["log_cost"], 0.0), 5) if keep else 0.0}
+            "verdict": coarse_verdict(v), "keep": keep, "kept_as": "cheaper" if keep else None,
+            "anomaly": any(anomaly.values()),
+            # R6-8: right direction but not kept (recorded so a run of reverts can be read)
+            "promising": bool(not keep and gm and gm < 1 and (fp.get("wins") or 0) > (fp.get("losses") or 0)),
+            "gain": round(max(-v["log_cost"], 0.0), 3) if keep else 0.0}
 
 
 CORPUS_WAIT_S = 4 * 3600
@@ -553,6 +629,7 @@ def eval_verifier(wt: Path, ad: Path) -> dict:
         time.sleep(60)
     if not (RUN / "verifier" / "corpus_replay.json").exists():
         return {"keep": False, "gain": 0.0, "refused": "replay corpus not built (stage-0 baseline not finished)"}
+    sbx.preflight()  # R6-6
     out = RUN / "verifier" / f"eval_{ve.tree_hash(wt / 'verifier')}_{int(time.time())}"
     summ = ve.evaluate(wt / "verifier", STATE / "verifier", out)
     c = summ["arms"]["candidate"]
@@ -666,19 +743,26 @@ def eval_learning(wt: Path, ad: Path, r: int, arm: str, start: dict) -> dict:
 def merge_plan(recs: list[dict]) -> dict:
     """Which arm's kept objects go into main. Disjoint kept objects of different arms all
     merge; the same object kept by two arms goes to the larger gain. superopt and verifier
-    are coupled (the pruner was evaluated with one specific verifier copy): if two arms kept
-    them separately, only the arm with the larger gain merges its pipeline objects."""
-    kept = {}
+    are coupled (each arm's keep decisions were made for that arm's own combination, with
+    main's pruner when the arm's pruner was not kept: R5-2), so they merge as a unit: every
+    kept pipeline object of exactly one arm, the one with the larger summed pipeline gain
+    (R6-2: choosing per object could leave main with main's pruner + another arm's verifier
+    after that arm's pruner was kept, a combination nobody evaluated)."""
+    kept, pipe = {}, {}
     for rec in recs:
         for k, v in (rec.get("eval") or {}).items():
-            if v.get("keep") and k in rec.get("touched", []) and (k not in kept or v.get("gain", 0) > kept[k][1]):
+            if not (v.get("keep") and k in rec.get("touched", [])):
+                continue
+            if k in ("superopt", "verifier"):
+                g = pipe.setdefault(rec["arm"], [0.0, []])
+                g[0] += v.get("gain", 0) or 0.0
+                g[1].append(k)
+            elif k not in kept or v.get("gain", 0) > kept[k][1]:
                 kept[k] = (rec["arm"], v.get("gain", 0))
-    pipe = {k: kept[k] for k in ("superopt", "verifier") if k in kept}
-    if len({a for a, _ in pipe.values()}) > 1:
-        best = max(pipe.values(), key=lambda x: x[1])[0]
-        for k in list(pipe):
-            if kept[k][0] != best:
-                del kept[k]
+    if pipe:
+        best = max(pipe, key=lambda a: pipe[a][0])
+        for k in pipe[best][1]:
+            kept[k] = (best, None)
     return {k: a for k, (a, _) in kept.items()}
 
 
@@ -854,6 +938,7 @@ def one_round() -> None:
                                     | {"config": incumbent_learning().get("config")},
               "kernel_hash": __import__("kernel.episode", fromlist=["kernel_hash"]).kernel_hash(),
               "judge_hash": se.judge_hash(), "code": start.get("code"), "code_now": dict(PROC_CODE),
+              "code_on_disk_sha": files_sha(code_fingerprint()),
               "study_spend_usd": batch.study_spend_estimate(), "ls_after": s}
     jdump(rd / "record.json", record)  # commit point of the round
     save_ls(s)
@@ -935,11 +1020,17 @@ def main() -> None:
             except BlockingIOError:
                 sys.exit("another loop process holds RUN/loop.lock")
             PROC_CODE.update(code_fingerprint())
+            check_frozen(PROC_CODE)
+            sbx.preflight()  # R6-6
             resume_finished_round()
             for _ in range(a.rounds):
                 if (RUN / "STOP").exists():
                     print("STOP file present")
                     break
+                # R6-9(c): the process keeps the code it loaded, but digest.py, contract.md and
+                # the seed files are read from disk: a change on disk stops the loop
+                if files_sha(code_fingerprint()) != files_sha(PROC_CODE):
+                    sys.exit("code on disk changed since this loop process started: restart it (and record the change)")
                 one_round()
 
 

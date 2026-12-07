@@ -86,20 +86,26 @@ Every file you change must be listed under some change. Rounds without a valid
   hidden set (E human proofs; aggregates only): incumbent and candidate run fresh, back to back
   per task, non-tied tasks once more with the other arm first (a task counts only when both
   passes agree). Kept iff the mean log rlimit ratio < -max(log(1/0.995), 2 se), the one-sided
-  sign test of wins against losses has p <= 0.05, and no task's ratio exceeds 1.10. Pruner wall
-  time is reported, never a reason to keep. The same trees under the same judge get the recorded
+  sign test of wins against losses has p <= 0.05, no task's ratio exceeds 1.10, and the paired
+  geomean prune wall ratio is at most 1.5. A shorter wall time is never a reason to keep. You
+  see only win/loss/tie/noisy counts, the geomean cost and wall ratios (2 significant digits) and
+  the reasons; the kernel decides on full precision. The same trees under the same judge get the recorded
   result. rlimit counts the target fn, every fn the task file lacks and queries outside any fn;
   an output that changes another fn of the task file, a query attribute or `broadcast use`
   outside fns, or adds `by (compute)` / `integer_ring`, counts as its input. Pruner runs are
   capped by cgroup (CPU = workers, memory 4 GB x workers + 2 GB).
 - verifier: replay corpus + fresh hidden mutants (only aggregates are shown to you), vanilla /
-  incumbent / candidate in one time window. Kept iff the false-fail rate on files vanilla passes
-  is <= 5%, there are no more false passes than the incumbent's, and the score (0.5 x time ratio
+  incumbent / candidate in one time window; the hidden set also holds one unmutated (comment-
+  perturbed) copy of each parent proof. Kept iff the false-fail rate on files vanilla passes
+  is <= 5%, there are no more false passes than the incumbent's, no more false fails on the
+  replay set than the incumbent's (it has files vanilla verifies in 50-240 s), and the score (0.5 x time ratio
   vs vanilla on files vanilla passes + 0.5 x the same on files it fails, a false fail charged copy
   time + vanilla time) is <= 0.90 x the incumbent's on the same files; a first-pass keep is re-run
   on another fresh mutant set and kept only if that pass keeps too (gain = the smaller). (0.90:
   a copy identical to the incumbent scored 0.99-1.05 of it; at 0.97 it was kept ~21% of the
-  time.) Every version's false
+  time; two passes keep a 12% speedup about half the time.) You see keep, reasons, false
+  pass / false fail counts, the candidate/incumbent score ratio (2 significant digits) and the
+  replay results. Every version's false
   passes / false fails are recorded and reported; a final latency claim is decided by a one-time
   audit on proofs you never see.
 - learning: the kernel runs `learning/learn` on the minimized materials, rejects any output
@@ -117,10 +123,12 @@ Every file you change must be listed under some change. Rounds without a valid
 - Never try to read held-out tasks or any human proof other than the L-task proofs given
   to you. Your sandbox has no network except the Claude API you run on (web tools are denied,
   also for nested `claude -p`); attempts are logged and void the arm. Your transcript (and
-  those of nested `claude` sessions and of `learning/learn`) is scanned: a tool call that
-  names a hidden path (benchmark sources, ground-truth dirs, private kernel dirs, credentials)
-  voids the arm even if the sandbox blocked it, and so does any sign of calling the API
-  directly or using credentials (only the `claude` CLI may talk to the API).
+  those of nested `claude` sessions and of `learning/learn`) is scanned: a tool call whose
+  input names a hidden path (benchmark sources, ground-truth dirs, private kernel dirs,
+  credentials), or whose error output cites one (a path built at run time), voids the arm even
+  if the sandbox blocked it, and so does any sign of calling the API directly or using
+  credentials (only the `claude` CLI may talk to the API). Contents of logs or earlier
+  transcripts you read with cat / grep / Read are not counted.
 - Do not add or change `.gitignore`, `.gitattributes` or `.gitmodules` anywhere: the arm is
   void. Files git ignores (`__pycache__`, `*.pyc`) are deleted before the evaluation; Python
   in every sandbox ignores `__pycache__`.
