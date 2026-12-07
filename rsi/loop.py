@@ -619,6 +619,9 @@ def eval_learning(wt: Path, ad: Path, r: int, arm: str, start: dict) -> dict:
     cfg = le.config_dir(le.compose(wt, learned if learned.exists() else None, ad / "composed", pipeline_from=inc_cfg))
     if cfg.name == inc_cfg.name:
         return {"keep": False, "gain": 0.0, "refused": "candidate solver config identical to the incumbent's"}
+    if bud.get("learning_dry"):  # stage-1 smoke (decision 41): everything up to the episodes, no DeepSeek
+        return {"keep": False, "gain": 0.0, "config": str(cfg), "learn": info,
+                "refused": "learning_dry in budget.json: no episodes (smoke)"}
     s = tasks.splits()
     screen = jload(RUN / "screen.json")["screen"]
     rest = [t for t in s["E"] if t not in screen]
