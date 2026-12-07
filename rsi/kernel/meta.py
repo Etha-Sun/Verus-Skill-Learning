@@ -140,6 +140,9 @@ def run_sandboxed(cmd_tail: list[str], state: Path, scratch: Path, ro: list[Path
                 return rc, list(px.denied)
         finally:
             shutil.rmtree(sd, ignore_errors=True)
+            # the per-try ~/.claude (account metadata, session files) is not kept where later
+            # rounds of the meta-agent could read it
+            shutil.rmtree(kd / "claude_home", ignore_errors=True)
 
 
 def call(prompt: str, state: Path, scratch: Path, ro: list[Path], log_prefix: Path, *,

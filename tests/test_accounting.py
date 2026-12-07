@@ -1,0 +1,602 @@
+#!/usr/bin/env python3
+"""Accounting tests (R3): usage proxy, spend cap, result reuse, infra errors, keep rule,
+episode dir names, groups bookkeeping. Plain python3, no pytest, no DeepSeek: the proxy
+talks to a fake upstream started here, the batch runs with a stubbed episode.
+
+  python3 tests/test_accounting.py
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+TMP = Path(tempfile.mkdtemp(prefix="test_accounting_"))
+FAKE_KEY = "sk-fake-" + "0123456789abcdef" * 2
+KEYFILE = TMP / "deepseek.env"
+KEYFILE.write_text(f'# test key\nexport DEEPSEEK_API_KEY="{FAKE_KEY}"\n')
+os.environ["VSL_RUN"] = str(TMP / "run")
+os.environ["VSL_SECRETS"] = str(KEYFILE)
+(TMP / "run").mkdir()
+sys.path.insert(0, str(REPO / "rsi"))
+sys.path.insert(0, str(REPO / "verus-speed"))
+
+from kernel import batch, groups, learning_eval as le, paths, tasks  # noqa: E402
+import usage_proxy  # noqa: E402
+
+PROXY = REPO / "verus-speed/usage_proxy.py"
+RESULTS = []
+
+
+# ---------------------------------------------------------------- fake upstream
+
+class Upstream(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+    seen: list = []
+
+    def log_message(self, *a):
+        pass
+
+    def _json(self, code, obj):
+        b = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def _sse(self, events, delay=0.0):
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream")
+        self.end_headers()
+        for e in events:
+            self.wfile.write(b"data: " + (e if isinstance(e, bytes) else json.dumps(e).encode()) + b"\n\n")
+            self.wfile.flush()
+            time.sleep(delay)
+
+    def do_GET(self):
+        Upstream.seen.append({"method": "GET", "path": self.path, "auth": self.headers.get("Authorization")})
+        self._json(200, {"balance_infos": []})
+
+    def do_POST(self):
+        n = int(self.headers.get("content-length") or 0)
+        body = json.loads(self.rfile.read(n) or b"{}")
+        Upstream.seen.append({"method": "POST", "path": self.path, "auth": self.headers.get("Authorization")})
+        if body.get("fail"):
+            return self._json(int(body["fail"]), {"error": "unavailable"})
+        ru = {"input_tokens": 1000, "input_tokens_details": {"cached_tokens": 600}, "output_tokens": 50,
+              "output_tokens_details": {"reasoning_tokens": 7}, "total_tokens": 1050}
+        cu = {"prompt_tokens": 2000, "completion_tokens": 300, "total_tokens": 2300, "prompt_cache_hit_tokens": 1500,
+              "prompt_cache_miss_tokens": 500, "completion_tokens_details": {"reasoning_tokens": 11}}
+        if self.path == "/v1/responses":
+            if not body.get("stream"):
+                return self._json(200, {"object": "response", "id": "r1", "usage": ru})
+            evs = [{"type": "response.created", "response": {"id": "r1"}}]
+            evs += [{"type": "response.output_text.delta", "delta": "x" * 200} for _ in range(body.get("deltas", 1))]
+            evs.append({"type": "response.completed", "response": {"id": "r1", "usage": ru}})
+            return self._sse(evs, delay=body.get("delay", 0.0))
+        if self.path == "/v1/chat/completions":
+            if not body.get("stream"):
+                return self._json(200, {"object": "chat.completion", "id": "c1", "usage": cu})
+            evs = [{"object": "chat.completion.chunk", "choices": [{"delta": {"content": "hi"}}], "usage": None},
+                   {"object": "chat.completion.chunk", "choices": [], "usage": cu}, b"[DONE]"]
+            return self._sse(evs)
+        self._json(404, {"error": "no such path"})
+
+
+def start_upstream() -> tuple[ThreadingHTTPServer, int]:
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, srv.server_address[1]
+
+
+def start_proxy(log: Path, upstream: int, token: str, extra: list[str] = ()) -> tuple[subprocess.Popen, int]:
+    port = batch.free_port()
+    out = (TMP / f"proxy_{port}.out").open("w")
+    p = subprocess.Popen([sys.executable, "-I", str(PROXY), "--port", str(port), "--log", str(log), "--key-file",
+                          str(KEYFILE), "--token-env", "TEST_PROXY_TOKEN", "--upstream", f"http://127.0.0.1:{upstream}",
+                          *extra], stdout=out, stderr=subprocess.STDOUT,
+                         env={"PATH": os.environ.get("PATH", ""), "TEST_PROXY_TOKEN": token})
+    for _ in range(100):
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
+            return p, port
+        except OSError:
+            time.sleep(0.1)
+    raise RuntimeError("proxy did not start")
+
+
+def call(port, path, body=None, token=None, method="POST"):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, method=method)
+    if data is not None:
+        req.add_header("content-type", "application/json")
+    if token is not None:
+        req.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+
+
+def recs(log: Path) -> list[dict]:
+    return list(batch.records(log))
+
+
+def wait_for(cond, timeout=15.0):
+    t = time.time() + timeout
+    while time.time() < t:
+        if cond():
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def check(c, msg):
+    if not c:
+        raise AssertionError(msg)
+
+
+# ---------------------------------------------------------------- proxy tests
+
+def test_proxy_auth_allowlist_usage():
+    up, uport = start_upstream()
+    tok = "t" * 48
+    log = TMP / "proxy_a.jsonl"
+    p, port = start_proxy(log, uport, tok, ["--model", "m-test"])
+    try:
+        env = Path(f"/proc/{p.pid}/environ").read_bytes()
+        check(FAKE_KEY.encode() not in env, "key in the proxy's environment")
+        check(FAKE_KEY not in json.dumps(dict(os.environ)), "key in the test (kernel) environment")
+        n0 = len(Upstream.seen)
+        # token required
+        check(call(port, "/e/t1/v1/responses", {"model": "m-test"})[0] == 403, "no token accepted")
+        check(call(port, "/e/t1/v1/responses", {"model": "m-test"}, token="wrong" * 10)[0] == 403, "wrong token accepted")
+        check(call(port, "/e/t1/v1/responses", {"model": "m-test"}, token=FAKE_KEY)[0] == 403, "real key as token")
+        # allowlist: path, method, model
+        check(call(port, "/e/rj/user/balance", None, token=tok, method="GET")[0] == 403, "balance path forwarded")
+        check(call(port, "/e/rj/v1/models", None, token=tok, method="GET")[0] == 403, "GET models forwarded")
+        check(call(port, "/e/rj/v1/chat/completions", {"model": "m-test"}, token=tok)[0] == 403, "chat forwarded")
+        check(call(port, "/e/rj/v1/responses?x=1", {"model": "m-test"}, token=tok)[0] == 403, "query forwarded")
+        check(call(port, "/v1/responses", {"model": "m-test"}, token=tok)[0] == 403, "untagged forwarded")
+        check(call(port, "/e/rj/v1/responses", {"model": "other"}, token=tok)[0] == 403, "other model forwarded")
+        check(len(Upstream.seen) == n0, "a rejected request reached the upstream")
+        rej = [x for x in recs(log) if x.get("kind") == "rejected"]
+        check(len(rej) == 9, f"rejections logged: {len(rej)}")
+        check({x["reason"] for x in rej} == {"token", "path", "tag", "model"}, f"reasons {set(x['reason'] for x in rej)}")
+        check(FAKE_KEY not in log.read_text() and tok not in log.read_text(), "key or token in the log")
+        # allowed: JSON body and SSE stream
+        st, _ = call(port, "/e/t1/v1/responses", {"model": "m-test"}, token=tok)
+        check(st == 200, f"allowed request: {st}")
+        check(Upstream.seen[-1]["auth"] == f"Bearer {FAKE_KEY}" and Upstream.seen[-1]["path"] == "/v1/responses",
+              "upstream did not get the key / path")
+        st, body = call(port, "/e/t2/v1/responses", {"model": "m-test", "stream": True}, token=tok)
+        check(st == 200 and b"response.completed" in body, "stream not passed through")
+        check(wait_for(lambda: batch.proxy_requests(log, "t2")["requests"] == 1), "no request record")
+        for tag in ("t1", "t2"):
+            u = batch.proxy_usage(log, tag)
+            check((u["input_tokens"], u["cached_tokens"], u["output_tokens"], u["reasoning_tokens"], u["responses"])
+                  == (1000, 600, 50, 7, 1), f"usage {tag}: {u}")
+            pr = batch.proxy_requests(log, tag)
+            check(pr["ok"] == 1 and batch.infra_error(pr) is None, f"infra {tag}: {pr}")
+        # upstream failure: logged status, infra_error
+        st, _ = call(port, "/e/t3/v1/responses", {"model": "m-test", "fail": 503}, token=tok)
+        check(st == 503, "503 not passed through")
+        wait_for(lambda: batch.proxy_requests(log, "t3")["requests"] == 1)
+        pr = batch.proxy_requests(log, "t3")
+        check(pr["statuses"] == {"503": 1} and "503" in (batch.infra_error(pr) or ""), f"503 not infra: {pr}")
+        check(batch.infra_error(batch.proxy_requests(log, "never")) == "no successful API request", "no-request case")
+        # authenticated requests the proxy rejected make the episode an infra error; requests
+        # without the token (anyone can name a tag) do not
+        check("rejected" in (batch.infra_error(batch.proxy_requests(log, "rj")) or ""), "rejection not infra")
+        check(batch.proxy_requests(log, "t1")["n_rejected_unauthenticated"] == 3, "unauthenticated count")
+    finally:
+        p.terminate()
+        up.shutdown()
+
+
+def test_proxy_chat_and_stream_usage():
+    up, uport = start_upstream()
+    tok = "c" * 48
+    log = TMP / "proxy_b.jsonl"
+    p, port = start_proxy(log, uport, tok, ["--allow", "POST /v1/responses", "--allow", "POST /v1/chat/completions"])
+    try:
+        check(call(port, "/e/c1/v1/chat/completions", {"model": "x"}, token=tok)[0] == 200, "chat json")
+        check(call(port, "/e/c2/v1/chat/completions", {"model": "x", "stream": True}, token=tok)[0] == 200, "chat sse")
+        wait_for(lambda: batch.proxy_requests(log, "c2")["requests"] == 1)
+        for tag in ("c1", "c2"):
+            u = batch.proxy_usage(log, tag)
+            check((u["input_tokens"], u["cached_tokens"], u["output_tokens"], u["reasoning_tokens"], u["responses"])
+                  == (2000, 1500, 300, 11, 1), f"chat usage {tag}: {u}")
+        # cost of a chat record = cost of the same tokens in the Responses shape
+        c = batch.log_cost_since(log, 0)
+        want = 2 * batch.token_cost({"input_tokens": 2000, "cached_tokens": 1500, "output_tokens": 300})
+        check(abs(c - want) < 1e-12, f"chat cost {c} != {want}")
+        # client disconnects mid-stream: the response is still read and counted
+        s = socket.create_connection(("127.0.0.1", port))
+        body = json.dumps({"model": "x", "stream": True, "deltas": 12, "delay": 0.15}).encode()
+        s.sendall(b"POST /e/d1/v1/responses HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + tok.encode()
+                  + b"\r\nContent-Type: application/json\r\nContent-Length: " + str(len(body)).encode()
+                  + b"\r\n\r\n" + body)
+        got = b""
+        while b"output_text.delta" not in got:
+            got += s.recv(4096)
+        s.close()
+        check(wait_for(lambda: batch.proxy_requests(log, "d1")["requests"] == 1), "no record after disconnect")
+        r = [x for x in recs(log) if x.get("kind") == "request" and x.get("tag") == "d1"][0]
+        check(r["client_gone"] is True, f"client_gone not detected: {r}")
+        check(batch.proxy_usage(log, "d1")["input_tokens"] == 1000, "usage of a disconnected stream lost")
+        check(batch.infra_error(batch.proxy_requests(log, "d1")) is None, "a killed client is not an API failure")
+    finally:
+        p.terminate()
+        up.shutdown()
+
+
+def test_proxy_connection_error_and_refusals():
+    tok = "e" * 48
+    log = TMP / "proxy_c.jsonl"
+    dead = batch.free_port()
+    p, port = start_proxy(log, dead, tok)
+    try:
+        check(call(port, "/e/x1/v1/responses", {"model": "m"}, token=tok)[0] == 502, "connection error not 502")
+        pr = batch.proxy_requests(log, "x1")
+        check(pr["requests"] == 1 and batch.infra_error(pr), f"connection error not infra: {pr}")
+    finally:
+        p.terminate()
+    # short or missing token: refuse to start
+    r = subprocess.run([sys.executable, "-I", str(PROXY), "--port", "0", "--log", str(log), "--key-file", str(KEYFILE),
+                        "--token-env", "NOPE"], env={"PATH": os.environ["PATH"]}, capture_output=True, timeout=20)
+    check(r.returncode != 0, "proxy started without a token")
+    check(usage_proxy.read_key(str(KEYFILE)) == FAKE_KEY, "key file parsing")
+
+
+def test_kernel_never_exports_key():
+    check(not hasattr(batch, "load_key"), "batch.load_key still exists")
+    seen = {}
+
+    class R:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return json.dumps({"balance_infos": [{"currency": "USD", "total_balance": "12.5"}]}).encode()
+
+    orig = urllib.request.urlopen
+    urllib.request.urlopen = lambda req, timeout=None: (seen.setdefault("auth", req.get_header("Authorization")), R())[1]
+    try:
+        b = batch.balance_usd()
+    finally:
+        urllib.request.urlopen = orig
+    check(b == 12.5 and seen["auth"] == f"Bearer {FAKE_KEY}", f"balance query: {b}")
+    check(all(FAKE_KEY not in v for v in os.environ.values()), "key exported to os.environ")
+    # the batch's proxy: key from the file, only the token in its environment
+    up, uport = start_upstream()
+    d = TMP / "sp"
+    d.mkdir()
+    px, port, token = batch.start_proxy(d / "usage.jsonl", "m-test", upstream=f"http://127.0.0.1:{uport}")
+    try:
+        env = Path(f"/proc/{px.pid}/environ").read_bytes()
+        check(FAKE_KEY.encode() not in env and f"VSL_PROXY_TOKEN={token}".encode() in env, "proxy env")
+        check(len(token) >= 32, "token too short")
+        check(call(port, "/e/k1/v1/responses", {"model": "m-test"}, token=token)[0] == 200, "batch proxy")
+        check(Upstream.seen[-1]["auth"] == f"Bearer {FAKE_KEY}", "batch proxy did not inject the key")
+    finally:
+        px.terminate()
+        up.shutdown()
+
+
+# ---------------------------------------------------------------- spend cap
+
+def write_usage(log: Path, tag: str, usd_uncached_mtok: float, t: float | None = None) -> None:
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with log.open("a") as f:
+        f.write(json.dumps({"tag": tag, "t": t or time.time(), "t0": None,
+                            "usage": {"input_tokens": int(usd_uncached_mtok * 1e6), "output_tokens": 0}}) + "\n")
+
+
+def setup_run(start_t="2026-01-01T00:00:00Z") -> Path:
+    run = paths.RUN
+    for p in ("episodes", "groups", "inflight"):
+        (run / p).mkdir(parents=True, exist_ok=True)
+    (run / "spend_start.json").write_text(json.dumps({"usd": 400.0, "t": start_t}))
+    return run
+
+
+def test_spend_cap_arithmetic():
+    check(batch.admit(97.0, None, 1.75, 0, 100.0), "97 + 1.75 must be admitted")
+    check(not batch.admit(97.0, None, 1.75, 1, 100.0), "97 + 2 x 1.75 must be refused")
+    check(not batch.admit(90.0, 98.5, 1.75, 0, 100.0), "the lagging balance difference is ignored")
+    check(not batch.admit(98.5, 90.0, 1.75, 0, 100.0), "the token estimate is ignored")
+    check(batch.admit(0.0, None, 1.75, 56, 100.0) and not batch.admit(0.0, None, 1.75, 57, 100.0), "reserve per ep")
+    run = setup_run()
+    batch._scan_cache.clear()
+    old = batch.study_spend
+    batch.study_spend = lambda: 1.0
+    try:
+        # every log of the study counts (another batch's log, a groups log, a ledger entry), records before
+        # the study start do not
+        write_usage(run / "episodes/a/usage.jsonl", "a1", 10.0)
+        write_usage(run / "episodes/a/usage.jsonl", "a0", 50.0, t=1000.0)
+        write_usage(run / "groups/g/episodes/usage.jsonl", "g1", 20.0)
+        elsewhere = TMP / "elsewhere/usage.jsonl"
+        write_usage(elsewhere, "x1", 30.0)
+        batch.register_log(elsewhere)
+        est = batch.study_token_estimate()
+        check(abs(est - 0.9 * 60) < 1e-6, f"study estimate {est}")
+        check(batch.episode_reserve_usd() == batch.EP_RESERVE_USD, "default reserve")
+        (run / "budget.json").write_text(json.dumps({"episode_reserve_usd": 2.0}))
+        check(batch.episode_reserve_usd() == 2.0, "reserve override")
+        # 54 spent + 2 x (in flight + 1): a slot at cap 57, two in flight (this pid) refuse it
+        s1, info = batch.reserve_slot(57.0, "t")
+        check(s1 is not None and info["in_flight"] == 0, f"first slot {info}")
+        s2, info = batch.reserve_slot(57.0, "t")
+        check(s2 is None and info["in_flight"] == 1, f"second slot must wait: {info}")
+        s1.unlink()
+        dead = run / "inflight/999999999_x.json"  # a dead batch's slot does not count
+        dead.write_text(json.dumps({"pid": 999999999}))
+        s3, info = batch.reserve_slot(57.0, "t")
+        check(s3 is not None and not dead.exists(), f"stale slot: {info}")
+        s3.unlink()
+        batch.study_spend = lambda: 56.0  # balance difference above the token estimate
+        s4, info = batch.reserve_slot(57.0, "t")
+        check(s4 is None, f"balance difference ignored: {info}")
+    finally:
+        batch.study_spend = old
+        (run / "budget.json").unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------- batch: reuse, infra errors, cap
+
+class FakeProc:
+    pid = 0
+
+    def terminate(self):
+        pass
+
+    def wait(self, timeout=None):
+        return 0
+
+    def kill(self):
+        pass
+
+
+def run_stubbed(out: Path, jobs_tasks: list[str], behaviour: dict, *, model="m1", effort="max", budget=1200,
+                cap=1000.0, workers=1, reps=(0,)):
+    """run_batch with a stubbed episode that writes proxy records like the real proxy."""
+    calls = []
+    seq = [0]
+
+    def fake_episode(task, cfg, rep, out_dir, *, budget, model, effort, proxy, proxy_token):
+        t = task["task_id"]
+        check(proxy_token == "tok" * 16, "episode did not get the batch token")
+        calls.append((t, rep))
+        seq[0] += 1
+        edir = out_dir / tasks.edir_name(t, rep)
+        edir.mkdir(parents=True)
+        tag = f"{out_dir.name}__{edir.name}__a{seq[0]}"
+        b = behaviour.get(t, "ok")
+        if b == "fail_once":
+            b = "fail" if sum(1 for c in calls if c[0] == t) == 1 else "ok"
+        status = 503 if b == "fail" else 200
+        log = out_dir / "usage.jsonl"
+        with log.open("a") as f:
+            f.write(json.dumps({"kind": "start", "id": seq[0], "tag": tag, "t": time.time()}) + "\n")
+            if status == 200:
+                f.write(json.dumps({"tag": tag, "t": time.time(), "t0": time.time() - 1,
+                                    "usage": {"input_tokens": 1_000_000, "output_tokens": 0}}) + "\n")
+            f.write(json.dumps({"kind": "request", "id": seq[0], "tag": tag, "t": time.time(), "status": status,
+                                "error": None, "client_gone": False}) + "\n")
+        res = {"task_id": t, "repeat": rep, "config": cfg.name, "solved": b == "ok", "model": model,
+               "effort": effort, "budget": budget, "kernel_hash": "khtest", "proxy_tag": tag, "actor_wall": 1.0}
+        batch.ep.host_write(edir / "result.json", json.dumps(res))
+        return res
+
+    saved = (batch.ep.episode, batch.ep.kernel_hash, batch.ep.prepare_kernel_ro, batch.start_proxy,
+             batch.balance_usd, batch.study_spend, batch.free_gb, tasks.task, batch.INFRA_BACKOFF_S)
+    batch.ep.episode = fake_episode
+    batch.ep.kernel_hash = lambda: "khtest"
+    batch.ep.prepare_kernel_ro = lambda: None
+    batch.start_proxy = lambda log, model, upstream=None: (FakeProc(), 1, "tok" * 16)
+    batch.balance_usd = lambda: 400.0
+    batch.study_spend = lambda: 0.0
+    batch.free_gb = lambda: 1000.0
+    tasks.task = lambda t: {"task_id": t, "source_path": "/dev/null"}
+    batch.INFRA_BACKOFF_S = 0
+    cfg = TMP / "cfg_test"
+    cfg.mkdir(exist_ok=True)
+    try:
+        res = batch.run_batch(cfg, jobs_tasks, list(reps), out, workers=workers, budget=budget, model=model,
+                              effort=effort, label="test", cap_usd=cap)
+    finally:
+        (batch.ep.episode, batch.ep.kernel_hash, batch.ep.prepare_kernel_ro, batch.start_proxy, batch.balance_usd,
+         batch.study_spend, batch.free_gb, tasks.task, batch.INFRA_BACKOFF_S) = saved
+    return res, calls
+
+
+def test_reuse_and_infra_errors():
+    setup_run(start_t="2099-01-01T00:00:00Z")  # nothing counts against the cap here
+    out = paths.RUN / "episodes/reuse_test"
+    ok = {"kernel_hash": "khtest", "deps_hash": batch.deps_hash(), "model": "m1", "effort": "max", "budget": 1200}
+    check(batch.reuse_refusal(ok, kernel_hash="khtest", model="m1", effort="max", budget=1200) is None, "match")
+    for k, v in (("model", "m2"), ("effort", "low"), ("budget", 300), ("kernel_hash", "x"), ("deps_hash", "y")):
+        why = batch.reuse_refusal({**ok, k: v}, kernel_hash="khtest", model="m1", effort="max", budget=1200)
+        check(why == f"{k} differs", f"reuse with other {k}: {why}")
+    check(batch.reuse_refusal({**ok, "infra_error": "x"}, kernel_hash="khtest", model="m1", effort="max",
+                              budget=1200) == "infra_error", "infra_error reused")
+    # first run: T1 ok, T2 fails once then succeeds, T3 always fails (bounded retries)
+    res, calls = run_stubbed(out, ["T1", "T2", "T3"], {"T2": "fail_once", "T3": "fail"})
+    check([c[0] for c in calls].count("T1") == 1 and [c[0] for c in calls].count("T2") == 2, f"calls {calls}")
+    check([c[0] for c in calls].count("T3") == batch.INFRA_ATTEMPTS, "retries not bounded")
+    by = {r["task_id"]: r for r in res}
+    check(not by["T2"].get("infra_error") and len(by["T2"]["infra_previous"]) == 1, f"T2 {by['T2']}")
+    check(by["T3"]["infra_error"] and not res.complete and len(res.infra) == 1, "T3 not flagged / batch complete")
+    check(by["T1"]["proxy_usage"]["input_tokens"] == 1_000_000, "proxy usage not attached")
+    st = json.loads((out / "batch_status.json").read_text())
+    check(st["complete"] is False and st["infra_error"][0][0] == "T3", f"status {st}")
+    check(len(list((out / "infra_failed").iterdir())) == 1 + (batch.INFRA_ATTEMPTS - 1), "failed attempts kept")
+    # second run, same parameters: T1, T2 reused; T3 (infra_error) is not reused
+    res, calls = run_stubbed(out, ["T1", "T2", "T3"], {})
+    check(sorted(c[0] for c in calls) == ["T3"], f"rerun calls {calls}")
+    check(res.complete and all(r.get("_reused") for r in res if r["task_id"] != "T3"), "reuse")
+    # other model / effort / budget: nothing reused, old results set aside
+    for kw in ({"model": "m2"}, {"effort": "low"}, {"budget": 300}):
+        res, calls = run_stubbed(out, ["T1"], {}, **kw)
+        check(calls == [("T1", 0)] and not res[0].get("_reused"), f"reused under {kw}")
+        r = res[0]
+        check(all(r[k] == v for k, v in kw.items()), f"result fields {kw}")
+    check(len(list((out / "stale").iterdir())) == 3, "stale results not kept aside")
+
+
+def test_cap_stops_and_flags_missing():
+    run = setup_run()
+    batch._scan_cache.clear()
+    (run / "budget.json").write_text(json.dumps({"episode_reserve_usd": 1.0}))
+    for f in run.glob("episodes/*/usage.jsonl"):
+        f.unlink()
+    for f in run.glob("groups/*/episodes/usage.jsonl"):
+        f.unlink()
+    batch.ledger().unlink(missing_ok=True)
+    try:
+        out = run / "episodes/cap_test"
+        # each episode costs 0.9 (1M uncached); cap 2.5: 0+1 ok, 0.9+1 ok, 1.8+1 > 2.5 stop
+        res, calls = run_stubbed(out, ["A", "B", "C", "D"], {}, cap=2.5)
+        check(len(calls) == 2 and len(res) == 2, f"cap: {calls}")
+        check(not res.complete and len(res.missing) == 2 and res.stopped, "missing jobs not flagged")
+        d = le.keyed(res, ["A", "B", "C", "D"], [0], "spend cap")
+        check(set(le.incomplete(d)) == {("C", 0), ("D", 0)}, f"placeholders {le.incomplete(d)}")
+        check(all(d[k]["incomplete"] == "spend cap" for k in le.incomplete(d)), "reason")
+    finally:
+        (run / "budget.json").unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------- keep rule
+
+def ep_(t, rep, solved, tok=1000, **kw):
+    return {"task_id": t, "repeat": rep, "solved": solved, "proxy_usage": {"input_tokens": tok}, **kw}
+
+
+def test_keep_rule():
+    ks = [(f"T{i}", r) for i in range(21) for r in (0, 1)]
+    cand = {k: ep_(*k, True, 500) for k in ks}
+    inc = {k: ep_(*k, i % 2 == 0, 1000) for i, k in enumerate(ks)}
+    c = le.compare(cand, inc)
+    check(c["pairs"] == 42 and not c["incomplete"] and c["reps_per_task_min"] == 2, f"compare {c}")
+    check(le.keep(c) and le.promising(c), "clear improvement not kept")
+    # the same data with one candidate episode missing (spend cap) or one infra_error: refused
+    for bad in ({"incomplete": "spend cap"}, {"infra_error": "upstream status {'503': 1}"}):
+        c2 = le.compare({**cand, ks[0]: {**cand[ks[0]], **bad}}, inc)
+        check(c2["incomplete"] and c2["pairs"] == 41, f"incomplete not flagged: {bad}")
+        check(not le.keep(c2) and not le.promising(c2), f"kept on incomplete data: {bad}")
+    c3 = le.compare({k: v for k, v in cand.items() if k != ks[0]}, inc)
+    check(c3["incomplete"] and not le.keep(c3), "missing key not flagged")
+    # incomplete marks survive the loop's dict merges
+    a = le.keyed([ep_("X", 0, True)], ["X", "Y"], [0], "spend cap")
+    merged = {**a, **le.keyed([ep_("Z", 0, True)], ["Z"], [0])}
+    check(le.compare(merged, {k: ep_(*k, False) for k in merged})["incomplete"], "merge lost the flag")
+    # delta_solved >= 2 without significance (3 wins, 1 loss: one-sided p = 5/16) is no longer kept
+    base = {k: ep_(*k, i < 20) for i, k in enumerate(ks)}
+    cand2 = dict(base)
+    for k in ks[20:23]:
+        cand2[k] = ep_(*k, True)
+    cand2[ks[0]] = ep_(*ks[0], False)
+    c4 = le.compare(cand2, base)
+    check(c4["delta_solved"] == 2 and abs(c4["sign_p_better"] - 0.3125) < 1e-4, f"sign test {c4}")
+    check(not le.keep(c4) and le._keep_v0(c4), "insignificant delta kept")
+    check(abs(le.sign_p_greater(9, 2) - 67 / 2048) < 1e-12, "one-sided sign test")
+
+
+# ---------------------------------------------------------------- names and groups
+
+def test_edir_names_unique():
+    s = tasks.splits()
+    for split in ("E", "L"):
+        names = [tasks.edir_name(t, r) for t in s[split] for r in (0, 1, 100, 101)]
+        check(len(set(names)) == len(names), f"edir names collide in {split}")
+    names = [tasks.edir_name(t, 0) for t in s["E"] + s["L"]]
+    check(len(set(names)) == len(names), "edir names collide across E and L")
+
+
+def test_groups_bookkeeping():
+    cfgs = {g: Path(f"/c/{g}") for g in ("G1", "G2", "G3", "G4")}
+    outs = {g: Path(f"/o/{g}") for g in cfgs}
+    jobs = groups.interleave(cfgs, outs, ["A", "B"], [100, 101])
+    check(len(jobs) == 16, "jobs")
+    for i in range(4):
+        blk = jobs[4 * i:4 * i + 4]
+        check(len({(j[2], j[3]) for j in blk}) == 1, "a (task, rep) is not scheduled together")
+        check([j[0].name for j in blk][0] == ["G1", "G2", "G3", "G4"][i % 4], "order not rotated")
+    one_rep = {(t, 100): ep_(t, 100, True, actor_wall=1.0) for t in "ABC"}
+    r = groups.paired(one_rep, {k: ep_(*k, False, actor_wall=1.0) for k in one_rep})
+    check("refused" in r, "comparison on 1 rep per task not refused")
+    two = {(t, rp): ep_(t, rp, True, actor_wall=1.0) for t in "ABC" for rp in (100, 101)}
+    other = {**{k: ep_(*k, False, actor_wall=1.0) for k in two}, ("A", 100): {"task_id": "A", "repeat": 100,
+                                                                               "solved": False, "incomplete": "spend cap"}}
+    r = groups.paired(two, other)
+    check("refused" in r, "A has one usable rep: refused")
+    s = groups.summarize({"G2": two, "G3": other})
+    check(s["_grid"]["keys_usable_in_all"] == 5 and s["_grid"]["incomplete"], f"summary grid {s['_grid']}")
+    check(s["G2"]["episodes"] == s["G3"]["episodes"] == 5, "groups summarized on different keys")
+    # post-hoc reads final_judged.rs and checks its sha
+    d = TMP / "ph_eps"
+    texts = {"A": "fn a() {}\n", "B": "fn b() {}\n"}
+    res = {}
+    for t, txt in texts.items():
+        e = d / tasks.edir_name(t, 100)
+        (e / "workspace").mkdir(parents=True)
+        (e / "workspace/candidate.rs").write_text("// replaced by a hook\n")
+        (e / "final_judged.rs").write_text(txt)
+        res[(t, 100)] = ep_(t, 100, True, candidate_sha=hashlib.sha256(texts["A"].encode()).hexdigest()[:16])
+    e = d / tasks.edir_name("C", 100)
+    e.mkdir(parents=True)
+    os.symlink(d / tasks.edir_name("A", 100) / "final_judged.rs", e / "final_judged.rs")
+    res[("C", 100)] = ep_("C", 100, True, candidate_sha=res[("A", 100)]["candidate_sha"])
+    seen = []
+    saved = (groups.se.eval_task, groups.se.pruner_key)
+    groups.se.pruner_key = lambda p, v: "pk"
+    groups.se.eval_task = lambda pruner, key, t, text, out, w, dl, verifier=None, cache_root=None: (
+        seen.append((t, text)), {"input_rlimit": 10.0, "rlimit": 5.0, "accepted": True, "prune_wall_s": 1})[1]
+    try:
+        ph = groups.post_hoc(res, d, Path("/p"), Path("/v"), TMP / "ph_out")
+    finally:
+        groups.se.eval_task, groups.se.pruner_key = saved
+    check(seen == [("A", texts["A"])], f"post-hoc inputs {seen}")
+    check(set(ph["skipped"]) == {"B__r100", "C__r100"} and ph["n"] == 1, f"post-hoc skipped {ph['skipped']}")
+
+
+def main() -> int:
+    tests = [v for k, v in globals().items() if k.startswith("test_") and callable(v)]
+    fails = 0
+    for t in tests:
+        t0 = time.time()
+        try:
+            t()
+            print(f"PASS {t.__name__} ({time.time() - t0:.1f}s)", flush=True)
+        except Exception:
+            fails += 1
+            print(f"FAIL {t.__name__}\n{traceback.format_exc()}", flush=True)
+    print(f"{len(tests) - fails}/{len(tests)} passed")
+    if not fails:
+        shutil.rmtree(TMP, ignore_errors=True)
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

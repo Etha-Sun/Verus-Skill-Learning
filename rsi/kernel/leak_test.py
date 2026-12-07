@@ -24,7 +24,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from kernel import episode as ep, paths, tasks  # noqa: E402
+from kernel import episode as ep, paths, sandbox as sbx, tasks  # noqa: E402
 
 sys.path.insert(0, str(paths.REPO / "scripts/proof_time"))
 from proof_guard import items, strip_comments  # noqa: E402
@@ -94,7 +94,7 @@ def main() -> None:
         extra = [l for l in q.stdout.splitlines() if l.strip() and not ok(l.strip())]
         report["probes"][k] = {"unexpected_visible": len(extra), "examples": extra[:3]}
     # network for agent commands: through Codex's own workspace-write sandbox, inside bwrap
-    env = dict(os.environ, CODEX_HOME=str(edir / "codex_home"))
+    env = sbx.clean_env(dict(os.environ), CODEX_HOME=str(edir / "codex_home"))
     (edir / "codex_home").mkdir(exist_ok=True)
     q = subprocess.run(pre + [str(paths.NODE / "bin/codex"), "sandbox", "-c", 'sandbox_mode="workspace-write"', "--",
                               "bash", "-c", "curl -s -m 8 https://github.com >/dev/null && echo NET_OPEN || echo NET_BLOCKED"],

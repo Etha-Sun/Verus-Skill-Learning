@@ -10,9 +10,9 @@ the only difference is whether the proof was minimized:
 kind = "raw" (human proof) or "min" (incumbent pruner output, only tasks where
 it was accepted; raw is restricted to the same tasks).
 
-Leak check: a learned solver config must not contain any line of an E target
-proof (a line of the human target function, >= 30 chars, absent from the E
-task's input file). E is the solver's evaluation set.
+Leak check (R3 revision): nothing the solver gets may contain a line of an E human
+proof or of the solver's own earlier E answers; outside learned skills, not even a
+line of an L human proof. Lines are compared without whitespace, as substrings.
 """
 from __future__ import annotations
 
@@ -50,40 +50,119 @@ def build(out: Path, proofs: dict[str, str], meta: dict[str, dict]) -> None:
         (d / "meta.json").write_text(json.dumps(meta.get(t, {}), indent=1))
 
 
+def _ws(s: str) -> str:
+    return re.sub(r"\s+", "", s)
+
+
 @lru_cache(None)
-def e_needles() -> frozenset:
-    """E-target-proof lines that occur in no L file (lines shared with the allowed
-    L material are generic idioms, not a leak)."""
-    allowed = set()
-    for t in tasks.splits()["L"]:
-        for f in (tasks.human_proof_path(t), Path(tasks.task(t)["source_path"])):
-            allowed |= {l.strip() for l in f.read_text().splitlines()}
+def _source_lines() -> frozenset:
+    """Whitespace-free lines of every non-H task file (code the solver may legitimately see)."""
+    s = tasks.splits()
     out = set()
-    for t in tasks.splits()["E"]:
-        src_lines = {l.strip() for l in Path(tasks.task(t)["source_path"]).read_text().splitlines()}
-        human = tasks.human_proof_path(t).read_text()
-        body = target_region(strip_comments(human), t)
-        for l in body.splitlines():
-            s = l.strip()
-            if len(s) >= 30 and s not in src_lines and s not in allowed and re.search(r"[a-z_]{4,}", s):
-                out.add(s)
+    for t in s["E"] + s["L"]:
+        out |= {_ws(l) for l in Path(tasks.task(t)["source_path"]).read_text().splitlines()}
     return frozenset(out)
 
 
-def leak_check(d: Path) -> list[str]:
-    """Paths (and needle prefixes) of E-target-proof lines found under d."""
+def _distinct(lines, exclude: frozenset) -> set:
+    out = set()
+    for l in lines:
+        w = _ws(l)
+        if len(w) >= 25 and w not in exclude and re.search(r"[a-z_]{4,}", w) and not w.startswith("//"):
+            out.add(w)
+    return out
+
+
+@lru_cache(None)
+def human_needles(split: str) -> frozenset:
+    """Proof lines of the split's human proofs (target fn + helper fns the human proof
+    adds), whitespace removed, that occur in no task file. H is never read (held-out
+    human proofs are hidden from every sandbox by construction)."""
+    assert split in ("E", "L")
+    src = _source_lines()
+    out = set()
+    for t in tasks.splits()[split]:
+        source = Path(tasks.task(t)["source_path"]).read_text()
+        human = tasks.human_proof_path(t).read_text()
+        out |= _distinct(strip_comments(tasks.human_regions(t, source, human, "target")).splitlines(), src)
+    return frozenset(out)
+
+
+@lru_cache(None)
+def e_needles() -> frozenset:
+    """E human-proof lines that are not also L human-proof lines (L lines may reach a
+    learned skill through the learning procedure)."""
+    return human_needles("E") - human_needles("L")
+
+
+_SOLVER_CACHE: dict = {}
+
+
+def e_solver_needles() -> frozenset:
+    """Lines the solver itself wrote in E episodes (final candidates of every config),
+    absent from task files and L human proofs. R3: the meta-agent can read episodes and
+    could put the solver's own E answers into the solver config (memorization)."""
+    # recursive: batches move episodes to stale/ and infra_failed/ subdirs
+    files = sorted(set(paths.RUN.glob("episodes/**/final_judged.rs")) |
+                   set(paths.RUN.glob("episodes/**/workspace/candidate.rs")) |
+                   set(paths.RUN.glob("groups/**/final_judged.rs")) |
+                   set(paths.RUN.glob("groups/**/workspace/candidate.rs")))
+    key = (len(files), max((f.stat().st_mtime for f in files), default=0))
+    if _SOLVER_CACHE.get("key") == key:
+        return _SOLVER_CACHE["val"]
+    E = set(tasks.splits()["E"])
+    excl = _source_lines() | human_needles("L")
+    out = set()
+    for f in files:
+        txt = sbx_read(f)
+        if txt is None:
+            continue
+        out |= _distinct(strip_comments(txt).splitlines(), excl)
+    out = frozenset(out)
+    _SOLVER_CACHE.update(key=key, val=out)
+    return out
+
+
+def sbx_read(p: Path) -> str | None:
+    from . import sandbox as sbx
+    return sbx.read_regular(p, 20_000_000)
+
+
+def _scan(d: Path, needles: dict[str, frozenset], limit: int = 20) -> list[str]:
+    """Hits of whitespace-free needles as substrings of whitespace-free file text
+    (R3: whole-line equality was evaded by reformatting). Reports only a hash of the
+    needle, never its text (the reports are visible to the meta-agent)."""
+    import hashlib
     hits = []
-    needles = e_needles()
-    for p in d.rglob("*"):
-        if not p.is_file() or p.stat().st_size > 5_000_000:
+    if not d.exists():
+        return hits
+    index = {}
+    for kind, ns in needles.items():
+        for n in ns:
+            index.setdefault(n[:24], []).append((kind, n))
+    for p in sorted(d.rglob("*")):
+        if p.is_symlink() or not p.is_file():
             continue
-        try:
-            txt = p.read_text(errors="ignore")
-        except Exception:
+        txt = sbx_read(p)
+        if txt is None:
+            hits.append(f"{p.relative_to(d)}: unreadable or too large (>20 MB)")
             continue
-        lines = {l.strip() for l in txt.splitlines()}
-        for n in needles & lines:
-            hits.append(f"{p.relative_to(d)}: {n[:40]}")
-        if len(hits) > 20:
-            break
+        s = _ws(txt)
+        for i in range(max(0, len(s) - 23)):
+            for kind, n in index.get(s[i:i + 24], ()):
+                if s.startswith(n, i):
+                    hits.append(f"{p.relative_to(d)}: {kind} line #{hashlib.sha256(n.encode()).hexdigest()[:8]}")
+                    break
+            if len(hits) > limit:
+                return hits
     return hits
+
+
+def leak_check(d: Path, allow_l: bool = True) -> list[str]:
+    """Lines of E human proofs or of the solver's own E answers under d; with
+    allow_l=False also L human-proof lines (for everything that is not a learned skill:
+    solver/common, superopt/, verifier/, learning/ -- G4 and G1 get no learned content)."""
+    needles = {"E-human": e_needles(), "E-solver": e_solver_needles()}
+    if not allow_l:
+        needles["L-human"] = human_needles("L")
+    return _scan(d, needles)

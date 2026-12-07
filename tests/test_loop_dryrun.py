@@ -1,0 +1,145 @@
+"""Dry run of rsi/loop.py with a fake meta-agent and fake evaluators (R3, 2026-12-07).
+
+No LLM, no DeepSeek, no Verus: checks the loop's own logic in a temporary RUN dir.
+  python3 tests/test_loop_dryrun.py
+- a kept change lands in main as one merge commit (object dirs only), notes separately;
+  each arm has its own branch, main never gets an arm's own commits;
+- a forged wt/.git (fsmonitor / hooks of an attacker repo) never runs on the host;
+- a void arm (unlisted file) is not merged and its notes are dropped;
+- an interruption during evaluation resumes without double counting;
+- an improver change starts a challenger; the duel round runs both arms one after the other.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+DRIVER = r'''
+import json, os, sys, subprocess
+from pathlib import Path
+sys.path.insert(0, os.environ["ROOT"] + "/rsi")
+import loop
+from kernel import meta, materials, batch
+RUN = loop.RUN
+PWN = Path(os.environ["PWN"])
+SCEN = json.loads(os.environ["SCEN"])
+
+def fake_call(prompt, state, scratch, ro, log_prefix, **kw):
+    r = loop.ls()["round"] + 1
+    arm = state.parent.name
+    act = SCEN.get(f"{r}:{arm}", SCEN.get(str(r), {}))
+    files = []
+    for f, txt in act.get("write", {}).items():
+        (state / f).parent.mkdir(parents=True, exist_ok=True)
+        (state / f).write_text(txt)
+        files.append(f)
+    if act.get("forge_git"):
+        evil = scratch / "evil"
+        subprocess.run(["git", "init", "-q", str(evil)], check=True)
+        subprocess.run(["git", "-C", str(evil), "config", "core.fsmonitor", f"touch {PWN}; false"], check=True)
+        (evil / ".git/hooks/pre-commit").write_text(f"#!/bin/sh\ntouch {PWN}\n")
+        os.chmod(evil / ".git/hooks/pre-commit", 0o755)
+        (state / ".git").write_text(f"gitdir: {evil}/.git\n")
+    if act.get("note"):
+        with (state / "notes/NOTES.md").open("a") as f:
+            f.write(act["note"] + "\n")
+    listed = [f for f in files if f not in act.get("unlisted", [])]
+    (state / "ROUND.json").write_text(json.dumps({"summary": f"r{r} {arm}", "changes": [
+        {"id": "c1", "files": listed}], "requested_eval": "superopt"}))
+    if act.get("crash_eval"):
+        Path(os.environ["CRASH"]).write_text("1")
+    return {"ok": True, "result": "done", "wall_s": 1.0, "tries": 1, "total_wall_s": 1.0,
+            "transcript": None, "transcripts": [], "usage": {}, "denied": []}
+
+meta.call = fake_call
+materials.leak_check = lambda d, allow_l=True: []
+batch.study_spend = lambda: 0.0
+batch.study_spend_estimate = lambda: 0.0
+
+def fake_eval(pruner, verifier, task_ids, out, **kw):
+    if Path(os.environ["CRASH"]).exists() and Path(os.environ["CRASH"]).read_text() == "1":
+        Path(os.environ["CRASH"]).write_text("2")
+        raise SystemExit("simulated kill during evaluation")
+    g = 0.5 if (pruner / "better.txt").exists() else 1.0
+    s = {"pruner": "k", "geomean_ratio": g, "geomean_prune_wall_s": 10.0, "per_task": {}, "n_accepted": 1, "n_tasks": 1}
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "summary.json").write_text(json.dumps(s))
+    return s
+
+loop.se.evaluate = fake_eval
+loop.se.pruner_key = lambda p, v: ("better" if (p / "better.txt").exists() else "base") + "_" + str(len(list(p.rglob("*"))))
+loop.subprocess = subprocess
+sys.argv = ["loop.py"] + sys.argv[1:]
+loop.main()
+'''
+
+
+def run(tmp: Path, scen: dict, *args) -> subprocess.CompletedProcess:
+    env = dict(os.environ, VSL_RUN=str(tmp / "run"), ROOT=str(ROOT), PWN=str(tmp / "pwned"),
+               SCEN=json.dumps(scen), CRASH=str(tmp / "crash"))
+    return subprocess.run([sys.executable, "-c", DRIVER, *args], env=env, capture_output=True, text=True)
+
+
+def git(run_dir: Path, *a) -> str:
+    return subprocess.run(["git", "-C", str(run_dir / "state"), *a], capture_output=True, text=True).stdout.strip()
+
+
+def main() -> None:
+    tmp = Path(tempfile.mkdtemp(prefix="loopdry_"))
+    rd = tmp / "run"
+    try:
+        rd.mkdir()
+        (rd / "digest").mkdir()
+        (rd / "digest/README.md").write_text("x")
+        (rd / "configs/cfg_seed").mkdir(parents=True)
+        (rd / "baseline.json").write_text(json.dumps({"dir": "episodes/base", "config": "configs/cfg_seed"}))
+        scen = {
+            "1": {"write": {"superopt/better.txt": "x"}, "note": "round 1 note", "forge_git": True},
+            "2": {"write": {"superopt/other.txt": "y", "verifier/oops.txt": "z"}, "unlisted": ["verifier/oops.txt"],
+                  "note": "void note"},
+            "3": {"write": {"improver/PROCEDURE.md": "v1 procedure", "superopt/x3.txt": "w"}, "crash_eval": True},
+        }
+        r = run(tmp, scen, "init")
+        assert r.returncode == 0, r.stderr
+        r = run(tmp, scen, "run", "--rounds", "2")
+        assert r.returncode == 0, r.stderr[-2000:]
+        assert not (tmp / "pwned").exists(), "forged .git executed code on the host"
+        rec1 = json.loads((rd / "rounds/r001/record.json").read_text())
+        assert rec1["arms"][0]["decision"].startswith("superopt:keep"), rec1["arms"][0]["decision"]
+        log = git(rd, "log", "--format=%s", "main")
+        assert "r1 champion: merge ['superopt']" in log and "r1 champion: notes" in log, log
+        assert "candidate" not in log and "improver v0" not in log, f"arm commits leaked into main: {log}"
+        assert (rd / "state/superopt/better.txt").exists()
+        assert git(rd, "rev-parse", "--verify", "-q", "arm/r001-champion"), "arm branch missing"
+        rec2 = json.loads((rd / "rounds/r002/record.json").read_text())
+        assert rec2["arms"][0]["decision"].startswith("void"), rec2["arms"][0]["decision"]
+        assert not (rd / "state/superopt/other.txt").exists()
+        assert "void note" not in (rd / "state/notes/NOTES.md").read_text()
+        # round 3: improver change; the fake evaluator 'crashes' once -> resume
+        r = run(tmp, scen, "run", "--rounds", "1")
+        assert r.returncode != 0 and "simulated kill" in (r.stderr + r.stdout), r.stderr[-1500:]
+        r = run(tmp, scen, "run", "--rounds", "1")
+        assert r.returncode == 0, r.stderr[-2000:]
+        ls = json.loads((rd / "loop_state.json").read_text())
+        assert ls["round"] == 3 and ls["challenger"] == "v1" and ls["duel_left"] == 2, ls
+        lines = [json.loads(l) for l in (rd / "rounds.jsonl").read_text().splitlines()]
+        assert [x["round"] for x in lines] == [1, 2, 3], lines
+        # round 4: duel, two arms, sequential
+        r = run(tmp, scen, "run", "--rounds", "1")
+        assert r.returncode == 0, r.stderr[-2000:]
+        rec4 = json.loads((rd / "rounds/r004/record.json").read_text())
+        assert rec4["duel"] and [a["arm"] for a in rec4["arms"]] == ["champion", "challenger"], rec4
+        assert not list((rd / "rounds").glob("r*/*/state")), "arm worktrees not cleaned"
+        print("ok   test_loop_dryrun")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

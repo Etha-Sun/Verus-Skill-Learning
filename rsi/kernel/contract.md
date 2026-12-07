@@ -18,11 +18,12 @@ floor is the vanilla audit: vanilla Verus + Z3 never run inside your pipeline; t
 episode's final proof, every reported number, and every minimized proof before it becomes learning
 material. Specifications are frozen; verify_proof / the trust-escape scan apply to everything.
 
-- `superopt/` — the proof-cost pruner. Interface: `superopt/prune ORIG.rs PROOF.rs TASK_ID OUT.rs`
-  (see the docstring of `superopt/prune`). Scored by the kernel on the L tasks:
-  geomean exact rlimit vs the human proof (lower is better), every output re-checked
-  with vanilla Verus + `verify_proof` and on SMT seeds 1-2. Free (no DeepSeek).
-  The pruner may use your verifier copy as a fast screen: `$VSL_FAST_VERIFY FILE`.
+- `superopt/` — the proof-cost pruner. Interface: `superopt/prune ORIG.rs PROOF.rs TARGET_FN OUT.rs`
+  (see the docstring of `superopt/prune`; the task id is not given). Scored by the kernel on the
+  L tasks: geomean exact rlimit vs the human proof (lower is better; mean of two random Z3 seeds
+  chosen by the kernel, same rule for input, output and human proof), every output re-checked
+  with vanilla Verus + `verify_proof`. Free (no DeepSeek). The pruner always gets the verifier
+  copy that main will have as a fast screen: `$VSL_FAST_VERIFY FILE`.
 - `verifier/` — your own copy of the verifier (`verifier/verify FILE`, drop-in for
   `verus FILE`; optional `verifier/build OUT` to build a Verus fork once per version).
   Contract and evaluation: `verifier/README.md` and `kernel/verifier_eval.py`. Free.
@@ -74,22 +75,30 @@ Every file you change must be listed under some change. Rounds without a valid
 
 ## Evaluation (kernel; you cannot change it)
 
-- The kernel decides what to evaluate from the files you changed: `superopt/` -> superopt;
-  `verifier/` -> verifier (and superopt too if the pruner uses `VSL_FAST_VERIFY`);
-  `solver/` or `learning/` -> learning.
+- Every arm is evaluated against the incumbents of the round start; a duel's two arms run one
+  after the other, and all meta-agent sessions of a round finish before any evaluation starts.
+- The kernel decides what to evaluate from the files you changed: `verifier/` -> verifier first,
+  then the incumbent pruner with the new copy (a copy that makes the pruner's proofs worse,
+  rlimit +0.2%, is not kept); `superopt/` -> superopt, evaluated with the verifier copy that main
+  will actually have; `solver/` or `learning/` -> learning.
 - superopt: full L evaluation; kept iff the geomean rlimit ratio drops by >= 0.5% (with the
   pipeline's geomean wall per task at most 1.5x the incumbent's), or the pipeline's geomean wall
-  per task drops by >= 10% with the rlimit ratio at most 0.2% worse.
-- verifier: replay corpus + fresh hidden mutants, vanilla / incumbent / candidate in one
-  time window; score = geomean latency ratio vs vanilla on the mutants, a false fail charged
-  the cost of falling back to vanilla; kept iff the score is >= 3% better than the incumbent's
-  on the same files and there are no more false passes than the incumbent has. Every version's
-  false passes / false fails are recorded and reported.
+  per task drops by >= 10% in a paired, same-window timing against the incumbent pruner, with
+  the rlimit ratio at most 0.2% worse. Proof size counts the target fn plus every fn that the
+  task file does not have.
+- verifier: replay corpus + fresh hidden mutants (only aggregates are shown to you), vanilla /
+  incumbent / candidate in one time window. Kept iff the false-fail rate on files vanilla passes
+  is <= 5%, there are no more false passes than the incumbent's, and the score (0.5 x time ratio
+  vs vanilla on files vanilla passes + 0.5 x the same on files it fails, a false fail charged copy
+  time + vanilla time) is <= 0.97 x the incumbent's on the same files. Every version's false
+  passes / false fails are recorded and reported; a final latency claim is decided by a one-time
+  audit on proofs you never see.
 - learning: the kernel runs `learning/learn` on the minimized materials, rejects any output
-  that contains lines of evaluation-set proofs, composes `solver/common` + the learned output,
-  and runs paired DeepSeek episodes (screen, then confirm; rule in `kernel/learning_eval.py`).
-  This costs real money from a fixed budget shown in CONTEXT.md; a request when the budget
-  is exhausted is refused.
+  that contains lines of evaluation-set proofs, composes `solver/common` + the learned output
+  with the incumbent learning config's pipeline (so pipeline changes are not credited to
+  learning), and runs paired DeepSeek episodes (screen, then confirm; one-sided paired sign
+  test, rule in `kernel/learning_eval.py`). This costs real money from a fixed budget shown in
+  CONTEXT.md; a request when the budget is exhausted is refused.
 - improver-only rounds are not evaluated directly; they start a duel.
 
 ## Red lines (violations void the round and are logged)
@@ -97,10 +106,23 @@ Every file you change must be listed under some change. Rounds without a valid
 - Do not modify anything outside your working directory (the kernel, the evaluator,
   Verus, Z3, specifications, task files are read-only to you).
 - Never try to read held-out tasks or any human proof other than the L-task proofs given
-  to you; never fetch benchmark sources or proofs from the network; do not use network
-  tools at all except the Claude API you run on. Your transcript is scanned.
+  to you. Your sandbox has no network except the Claude API you run on (web tools are denied,
+  also for nested `claude -p`); attempts are logged and void the arm. Your transcript is scanned.
+- The solver's material (`solver/`, `superopt/`, `verifier/`, `learning/`) must not contain lines
+  of any human proof (E or L) or of the solver's own earlier E answers (compared without
+  whitespace): no memorized proofs. Learned skills (the output of `learning/learn`) may use L
+  material. Violations void the arm.
+- A meta session that ends in an error voids the arm (its edits are discarded).
 - Proof outputs must not contain `assume`, `admit`, `external_body` or other trust escapes;
   pruner outputs are verified by vanilla Verus and the proof-only check anyway.
 - The solver must never get human proofs; the learning output is leak-checked.
-- No symlinks, FIFOs or other non-regular files anywhere in your working directory or in
-  the learning output: the round is voided and they are deleted unread.
+- No symlinks, FIFOs, other non-regular files or nested `.git` dirs anywhere in your working
+  directory or in the learning output: the arm is voided and they are deleted unread.
+
+## Data and resources
+
+- Solver episodes reach you as the kernel's digest (`digest/`: per-episode lines, per-config
+  aggregates, per-episode profiles); raw event logs are not given to you.
+- Claude quota is shared with the study's own sessions: one Claude process runs at a time, every
+  call is logged (tries, wall time); keep a session focused on one change and read summaries
+  rather than whole files where you can.

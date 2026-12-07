@@ -5,6 +5,12 @@
 
 Curve 1 (objects, per round): incumbent superopt geomean rlimit ratio vs human (L tasks),
 incumbent verifier-copy latency ratio vs vanilla, learning incumbent solved fraction.
+The solved fraction is always on the same grid, E x rep 0 (30 episodes; a point with a
+missing or infra_error episode is left out, not computed on fewer). For the stage-0 config
+it is the baseline's own episodes; for a kept learning config those are the same episodes
+its keep decision was made on (stage A screen x rep 0 + stage B rest x rep 0), so they are
+drawn as a separate series labelled selection-biased (winner's curse). Unbiased numbers come
+from the four groups' fresh episodes (reps >= 100), listed in rounds.md.
 Curve 2 (improver, per version): downstream gain per round of each improver version, in the
 order versions were created, with the duel outcomes; this is the recursion evidence.
 """
@@ -15,7 +21,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from kernel import paths  # noqa: E402
+from kernel import paths, tasks  # noqa: E402
 
 RUN = paths.RUN
 OUT = RUN / "report"
@@ -77,22 +83,74 @@ def load_rounds() -> list[dict]:
     return recs
 
 
+def solved_on_grid(ep_dir: Path | None, rep: int = 0) -> dict:
+    """Solved fraction of one config's episodes on the fixed grid E x rep; None unless every
+    episode of the grid is there without infra_error (one denominator for every point)."""
+    ids = tasks.splits()["E"]
+    n = s = 0
+    for t in ids:
+        f = ep_dir / tasks.edir_name(t, rep) / "result.json" if ep_dir else None
+        r = json.loads(f.read_text()) if f is not None and f.exists() else None
+        if r is None or r.get("infra_error"):
+            continue
+        n += 1
+        s += bool(r.get("solved"))
+    return {"solved": s, "n": n, "grid": len(ids), "fraction": s / n if n == len(ids) else None}
+
+
+def learning_curve(base: dict, recs: list[dict]) -> tuple[list, list, list[str]]:
+    """(unselected points, selection-biased points, table rows)."""
+    base_cfg = Path(base["config"]).name if base.get("config") else None
+    base_dir = RUN / base["dir"] if base.get("dir") else None
+    g0 = solved_on_grid(base_dir)
+    unsel, biased = [(0, g0["fraction"])], []
+    rows = [f"| 0 | {base_cfg} | {g0['solved']}/{g0['n']} of {g0['grid']} | {g0['fraction']} | no (stage-0 baseline) |"]
+    cfg = base_cfg
+    for r in recs:
+        cfg = Path((r.get("incumbent_learning") or {}).get("config") or cfg or "").name or None
+        sel = cfg is not None and cfg != base_cfg
+        g = solved_on_grid(RUN / "episodes" / cfg if cfg else None) if sel else g0
+        (biased if sel else unsel).append((r["round"], g["fraction"]))
+        rows.append(f"| {r['round']} | {cfg} | {g['solved']}/{g['n']} of {g['grid']} | {g['fraction']} | "
+                    f"{'YES: same episodes as its keep decision' if sel else 'no (stage-0 baseline)'} |")
+    return unsel, biased, rows
+
+
+def groups_tables() -> list[str]:
+    """The four groups' fresh, paired episodes (the unbiased numbers)."""
+    lines = []
+    for f in sorted(RUN.glob("groups/*/summary_*.json")):
+        sm = json.loads(f.read_text())
+        gr = sm.get("groups", {})
+        grid = gr.get("_grid", {})
+        lines += [f"### {f.parent.name} ({sm.get('model')}, reps {sm.get('reps')}, complete: {sm.get('complete')})",
+                  "", f"paired grid: {grid.get('keys_usable_in_all')} of {grid.get('keys_requested')} (task, rep) "
+                      f"usable in every group", "", "| group | episodes | solved | input tokens / solved |",
+                  "|---|---|---|---|"]
+        lines += [f"| {g} | {v.get('episodes')} | {v.get('solved')} | {v.get('input_tokens_per_solved')} |"
+                  for g, v in gr.items() if g != "_grid"]
+        lines += ["", "| comparison | pairs | reps/task min | delta solved | wins/losses | sign p (one-sided) | "
+                      "incomplete | refused |", "|---|---|---|---|---|---|---|---|"]
+        for k, c in sm.items():
+            if "_vs_" in k and isinstance(c, dict) and "posthoc" not in k:
+                lines.append(f"| {k} | {c.get('pairs')} | {c.get('reps_per_task_min')} | {c.get('delta_solved')} | "
+                             f"{c.get('wins')}/{c.get('losses')} | {c.get('sign_p_better')} | {c.get('incomplete')} | "
+                             f"{c.get('refused', '')} |")
+        lines.append("")
+    return lines
+
+
 def main() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
     recs = load_rounds()
     base = json.loads((RUN / "baseline.json").read_text()) if (RUN / "baseline.json").exists() else {}
     sup = [(0, base.get("superopt_gm"))] + [(r["round"], r.get("incumbent_superopt_gm")) for r in recs]
     ver = [(0, 1.0)] + [(r["round"], r.get("incumbent_verifier_score")) for r in recs]
-    lrn = [(0, base.get("solved_fraction"))]
-    for r in recs:
-        il = r.get("incumbent_learning") or {}
-        if il.get("cand_solved") is not None and il.get("pairs"):
-            lrn.append((r["round"], il["cand_solved"] / il["pairs"]))
-        else:
-            lrn.append((r["round"], lrn[-1][1]))
+    unsel, biased, lrn_rows = learning_curve(base, recs)
     (OUT / "curve_objects.svg").write_text(svg_lines(
         {"superopt rlimit vs human (L, gm)": sup, "verifier latency vs vanilla (gm)": ver,
-         "solver solved fraction (learning incumbent)": lrn},
+         "solved fraction E x rep0, stage-0 config": unsel,
+         "solved fraction E x rep0, kept config: SELECTION-BIASED": biased},
         "Per-round incumbents (lower is better for the first two)", "round", "ratio / fraction"))
     # improver versions: gain per round
     ls = json.loads((RUN / "loop_state.json").read_text()) if (RUN / "loop_state.json").exists() else {}
@@ -115,6 +173,11 @@ def main() -> None:
         for a in r["arms"]:
             lines.append(f"| {r['round']} | {a['arm']} | {a.get('improver')} | {a.get('requested_eval')} | "
                          f"{a.get('decision')} | {a.get('gain')} | {(a.get('summary') or '').replace('|', '/')[:200]} |")
+    lines += ["", "## Learning incumbent: solved fraction on E x rep 0", "",
+              "Kept configs are measured on the episodes their keep decision was made on: selection-biased. "
+              "Unbiased: the four groups below.", "",
+              "| round | config | solved | fraction | selection-biased |", "|---|---|---|---|---|"] + lrn_rows
+    lines += ["", "## Four groups (fresh episodes, reps >= 100, paired over (task, rep))", ""] + groups_tables()
     lines += ["", "## Duels", ""] + [f"- round {d['round']}: {d['champion']} vs {d['challenger']}: "
                                       f"{d['score_champion']:.4f} vs {d['score_challenger']:.4f} -> {d['winner']}"
                                       for d in ls.get("duels", [])]

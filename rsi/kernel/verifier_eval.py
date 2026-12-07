@@ -12,44 +12,64 @@ Contract of the mutable object `verifier/` in the state:
                                 read-only: Verus sources (VSL_VERUS_SRC = vanilla bb1f342,
                                 VSL_VERUS_SRC_DEV = the latest E3-E12 tree, the starting point;
                                 VSL_VERUS_SRC_FAST = an older fast tree), toolchains, cargo cache;
-                                OUT = RUN/verifier_build/<hash>.
+                                OUT = RUN/verifier_build/<hash>; the kernel's log and completion
+                                marker are RUN/verifier_build/<hash>.log / <hash>.done.json (outside OUT).
 
 The vanilla Verus binary and its verdict stay the only judge of solved / valid.
 
 Evaluation (fixed here; the meta-agent cannot change it):
-  files  = replay corpus (fixed once: snapshots of the solver's own verifier calls in the
-           baseline episodes, at most 2 per task, plus the L human proofs; visible to the
-           meta-agent as dev data)
-         + fresh mutants (new seed per evaluation: 1-3 single-line proof statements deleted
-           from the target of an L human proof; hidden from the meta-agent, so a verifier
-           that memorizes verdicts of visible files gains nothing on them)
-  per file, in one time window: vanilla (`verus FILE --output-json`, success field),
-  incumbent and candidate copies (exit status), 4 files at a time, 600 s timeout each
-  false pass = copy says verified where vanilla does not; false fail = the reverse
-  score  = geomean over the fresh mutants of r = copy wall / vanilla wall (paired); a false fail
-           is charged r = (copy + vanilla) / vanilla, the cost of falling back to vanilla
-  keep iff score_candidate <= 0.97 * score_incumbent on the same files and the candidate has no
-           more false passes than the incumbent on the same files (soundness does not regress).
-Verdict differences are measured and reported for every version; there is no absolute gate on
-using a copy in the loop (task spec 2026-12-07 update): the vanilla audit decides every outcome.
+  hidden set  fresh mutants of the L human proofs: 2-5 proof statements (assert, reveal/hide,
+              broadcast use, and lemma calls inside proof fns or proof blocks; never a `let` or an
+              exec statement) deleted from the proof region (target fn + fns the task file lacks),
+              plus random comment lines, so an exact-content table misses. Seed from os.urandom,
+              recorded only in RUN/kernel_private, as are the mutants, the per-file rows and the
+              copies' VSL_VERIFIER_CACHE dirs (deleted after the run). The meta-visible eval dir
+              gets aggregates only.
+  replay set  the replay corpus (fixed, visible dev data: snapshots of the solver's own verifier
+              calls in the baseline episodes plus the L human proofs); never scored, run with its
+              own caches (nothing computed on it reaches the hidden set); the summary shows the
+              ids of its verdict differences.
+  per file, in one time window and random order: vanilla (`verus FILE --output-json`), incumbent
+  and candidate copies (exit status); 3 files at a time, 600 s timeout each.
+  pos = hidden files vanilla verifies, neg = the others (vanilla timeouts dropped);
+  false pass = a copy verifies a neg file; false fail = a copy rejects a pos file.
+  score = 0.5 * sum(copy wall on pos, a false fail charged copy + vanilla wall) / sum(vanilla wall on pos)
+        + 0.5 * sum(copy wall on neg) / sum(vanilla wall on neg)
+  keep iff  false fails <= 5% of pos (absolute), false passes <= the incumbent's on the same files,
+            and score <= 0.97 x the incumbent's score on the same files (vanilla itself: 1.0);
+  gain = ln(incumbent score / candidate score) when kept.
+R3 (2026-12-07): the old geomean over mutants charged a false fail ~1x while a fast reject of a file
+vanilla also rejects earned ~0.001x, so an always-reject copy was kept (gain 1.6-2.5); the mutants
+were single-line deletions enumerable from visible proofs, the seed was published and the cache stayed
+visible, so a verdict lookup table was kept too.
+
+final_audit(): the one-time audit of a frozen copy for a "1/10 latency, zero verdict difference" claim
+on E-task human proofs (never shown to the meta-agent), aggregate output only.
 """
 from __future__ import annotations
 
 import concurrent.futures as cf
+import contextlib
+import fcntl
 import hashlib
 import json
 import math
 import os
 import random
 import re
+import secrets
 import shutil
+import stat
 import subprocess
+import sys
 import time
 from pathlib import Path
 
 from . import paths, tasks
 from . import sandbox as sbx
-from .materials import target_region
+
+sys.path.insert(0, str(paths.REPO / "scripts/proof_time"))
+from proof_guard import _scan, items, match_brace  # noqa: E402
 
 VDIR = paths.RUN / "verifier"
 BUILD = paths.RUN / "verifier_build"
@@ -58,6 +78,13 @@ SRC = paths.CACHE / "src/verus-src-bb1f342"
 SRC_FAST = paths.CACHE / "src/verus-src-bb1f342-fast"
 SRC_DEV = paths.CACHE / "src/verus-src-bb1f342-dev"  # latest E3-E12 tree (patch in verus-speed/patches/)
 TIMEOUT = 600
+FN_MAX = 0.05        # max false-fail rate on the files vanilla verifies
+MARGIN = 0.97        # keep iff score <= MARGIN * incumbent score
+K_HIDDEN = (2, 3, 4, 5)  # statements deleted per hidden mutant (no single deletions: enumerable)
+MIN_SITES = 8        # a source proof with fewer deletable statements is too enumerable to use
+RULE = ("score = 0.5*sum(copy wall | vanilla passes; false fail charged copy+vanilla)/sum(vanilla wall | passes) "
+        "+ 0.5*sum(copy wall | vanilla fails)/sum(vanilla wall | fails), on hidden mutants only; keep iff "
+        f"false-fail rate <= {FN_MAX}, false passes <= incumbent's, score <= {MARGIN} x incumbent's score")
 
 
 def tree_hash(d: Path) -> str:
@@ -74,33 +101,83 @@ def sandbox(ro: list[Path], rw: list[Path]) -> list[str]:
             + sbx.ro(paths.CACHE / "rustup", paths.CACHE / "cargo", paths.TOOLCHAIN, *ro) + sbx.rw(*rw) + ["--"])
 
 
+def _free_gb() -> float:
+    for l in open("/proc/meminfo"):
+        if l.startswith("MemAvailable:"):
+            return int(l.split()[1]) / 1e6
+    return 0.0
+
+
+def _wait_mem(gb: float = 40) -> None:
+    while _free_gb() < gb:
+        time.sleep(30)
+
+
+@contextlib.contextmanager
+def _flock(p: Path):
+    fd = os.open(p, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _is_regular(p: Path) -> bool:
+    """lstat: a symlink to a regular file is not one."""
+    try:
+        return stat.S_ISREG(os.lstat(p).st_mode)
+    except OSError:
+        return False
+
+
+def _write_new(p: Path, text: str) -> None:
+    """Write p by renaming a fresh temp file over it: never follows a link at p."""
+    tmp = p.with_name(f".{p.name}.{secrets.token_hex(4)}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.replace(tmp, p)
+
+
 def build(verifier: Path) -> Path:
-    """Run verifier/build once per tree hash; returns the build dir (may be empty)."""
+    """Run verifier/build once per tree hash; returns the build dir (may be empty). The marker
+    and the log live next to the build dir, which the sandbox cannot reach (R3: the build script
+    planted a symlink at the in-dir marker and the host's write overwrote the link target)."""
     h = tree_hash(verifier)
     out = BUILD / h
-    done = out / ".kernel_build_done.json"
-    if done.exists():
+    done = BUILD / f"{h}.done.json"
+    if _is_regular(done):
         return out
-    out.mkdir(parents=True, exist_ok=True)
-    info = {"hash": h, "rc": None}
-    if (verifier / "build").exists():
-        env = paths.verus_env()
-        env.pop("DEEPSEEK_API_KEY", None)
-        env.update(HOME=str(paths.HOME), TMPDIR=str(out / ".tmp"), VSL_VERUS=str(paths.VERUS),
-                   VSL_VERUS_SRC=str(SRC), VSL_VERUS_SRC_FAST=str(SRC_FAST), VSL_VERUS_SRC_DEV=str(SRC_DEV),
-                   CARGO_NET_OFFLINE="true")
-        (out / ".tmp").mkdir(exist_ok=True)
-        t0 = time.monotonic()
-        with (out / ".kernel_build.log").open("w") as log:
-            try:
-                p = subprocess.run(sandbox([verifier, SRC, SRC_FAST, SRC_DEV], [out]) + [str(verifier / "build"), str(out)],
-                                   cwd=out, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=3 * 3600)
-                info["rc"] = p.returncode
-            except subprocess.TimeoutExpired:
-                info["rc"] = -9
-        info["wall_s"] = round(time.monotonic() - t0, 1)
-        shutil.rmtree(out / ".tmp", ignore_errors=True)
-    done.write_text(json.dumps(info))
+    BUILD.mkdir(parents=True, exist_ok=True)
+    with _flock(BUILD / f"{h}.lock"):
+        if _is_regular(done):
+            return out
+        # an unfinished build may hold anything the sandbox left there: start over
+        if out.is_symlink() or out.is_file():
+            out.unlink()
+        elif out.exists():
+            shutil.rmtree(out)
+        out.mkdir()
+        info = {"hash": h, "rc": None}
+        if (verifier / "build").exists():
+            env = paths.verus_env()
+            env.update(HOME=str(paths.HOME), TMPDIR=str(out / ".tmp"), VSL_VERUS=str(paths.VERUS),
+                       VSL_VERUS_SRC=str(SRC), VSL_VERUS_SRC_FAST=str(SRC_FAST), VSL_VERUS_SRC_DEV=str(SRC_DEV),
+                       CARGO_NET_OFFLINE="true")
+            (out / ".tmp").mkdir()
+            t0 = time.monotonic()
+            fd = os.open(BUILD / f"{h}.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+            with os.fdopen(fd, "w") as log:
+                try:
+                    p = subprocess.run(sandbox([verifier, SRC, SRC_FAST, SRC_DEV], [out]) + [str(verifier / "build"), str(out)],
+                                       cwd=out, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=3 * 3600)
+                    info["rc"] = p.returncode
+                except subprocess.TimeoutExpired:
+                    info["rc"] = -9
+            info["wall_s"] = round(time.monotonic() - t0, 1)
+            shutil.rmtree(out / ".tmp", ignore_errors=True)
+        _write_new(done, json.dumps(info))
     return out
 
 
@@ -109,7 +186,6 @@ def run_copy(verifier: Path, bdir: Path, cache: Path, text: str, work: Path) -> 
     f = work / "candidate.rs"
     f.write_text(text)
     env = paths.verus_env()
-    env.pop("DEEPSEEK_API_KEY", None)
     env.update(HOME=str(paths.HOME), TMPDIR=str(work), VSL_VERUS=str(paths.VERUS),
                VSL_VERIFIER_BUILD=str(bdir), VSL_VERIFIER_CACHE=str(cache))
     t0 = time.monotonic()
@@ -146,8 +222,9 @@ def replay_corpus(baseline_dirs: list[Path] | None = None) -> list[dict]:
     f = VDIR / "corpus_replay.json"
     if f.exists():
         return json.loads(f.read_text())
+    from .superopt_eval import human_dir
     rnd = random.Random(20261207)
-    items = []
+    items_ = []
     for bd in baseline_dirs or []:
         by_task: dict[str, list] = {}
         for log in sorted(bd.glob("*/calls/verus_calls.jsonl")):
@@ -168,44 +245,135 @@ def replay_corpus(baseline_dirs: list[Path] | None = None) -> list[dict]:
             fails = [s for rc, s in calls if rc != 0]
             passes = [s for rc, s in calls if rc == 0]
             pick = ([rnd.choice(fails)] if fails else []) + ([rnd.choice(passes)] if passes else [])
-            items += [{"id": f"replay:{tid}:{Path(s).stem}", "path": s} for s in pick[:2]]
-    hdir = paths.RUN / "superopt_cache" / "human"
-    items += [{"id": f"human:{p.stem}", "path": str(p)} for p in sorted(hdir.glob("*.rs"))]
+            items_ += [{"id": f"replay:{tid}:{Path(s).stem}", "path": s} for s in pick[:2]]
+    items_ += [{"id": f"human:{p.stem}", "path": str(p)} for p in sorted(human_dir().glob("*.rs"))]
     VDIR.mkdir(parents=True, exist_ok=True)
-    f.write_text(json.dumps(items, indent=1))
-    return items
+    f.write_text(json.dumps(items_, indent=1))
+    return items_
 
 
-STMT = re.compile(r"^\s*(assert\s*\(.*\)\s*;|[A-Za-z_][\w:<>]*\s*\(.*\)\s*;|reveal(_with_fuel)?\s*\(.*\)\s*;"
-                  r"|broadcast\s+use\s+.*;|hide\s*\(.*\)\s*;)\s*$")
+# statements that are ghost wherever they appear
+GHOST_STMT = re.compile(r"^\s*(assert\s*\(.*\)\s*;|reveal(_with_fuel)?\s*\(.*\)\s*;|hide\s*\(.*\)\s*;"
+                        r"|broadcast\s+use\s+.*;)\s*$")
+# a call statement: a lemma call inside a proof fn or a proof block, an exec call elsewhere
+CALL_STMT = re.compile(r"^\s*[A-Za-z_][\w:<>]*\s*\(.*\)\s*;\s*$")
+NOT_STMT = re.compile(r"^\s*(let|if|else|while|for|loop|match|return|break|continue|unsafe|fn|pub)\b")
+PROOF_BLOCK = re.compile(r"\bproof\s*\{")
 
 
-def fresh_mutants(seed: int, n_tasks: int = 12, per_task: int = 2) -> list[dict]:
-    """Delete 1-3 random single-line proof statements inside the target of L human proofs."""
-    rnd = random.Random(seed)
-    hdir = paths.RUN / "superopt_cache" / "human"
-    humans = sorted(hdir.glob("*.rs"))
-    out_dir = PRIVATE / f"mutants_{seed}"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    res = []
-    for h in rnd.sample(humans, min(n_tasks, len(humans))):
-        text = h.read_text()
-        reg = target_region(text, h.stem)
-        if not reg:
+def _blank(text: str) -> tuple[str, bytearray]:
+    """(text with every comment / literal character but newlines turned into a space,
+    per-position flag 'inside a comment or literal')."""
+    out, inside = list(text), bytearray(len(text))
+    for _k, a, b in _scan(text):
+        for i in range(a, b):
+            inside[i] = 1
+            if out[i] != "\n":
+                out[i] = " "
+    return "".join(out), inside
+
+
+def _line_starts(text: str) -> list[int]:
+    return [0] + [i + 1 for i, c in enumerate(text) if c == "\n"]
+
+
+def proof_sites(text: str, orig: str, target: str) -> list[int]:
+    """Indices of the single-line proof statements of the proof region (the target fn and
+    every fn the task file lacks) that a mutant may delete: ghost statements anywhere, call
+    statements only inside a proof fn or a `proof { }` block; never a `let` or other exec
+    statement (R3: `let ((a, b), c) = self.f(x);` was deleted, a 0.2 s compile error). A site
+    starts a statement (the previous code line ends with ; { or }) and balances its brackets,
+    so the continuation line of a multi-line statement is never deleted."""
+    names = {it[0] for it in items(orig)}
+    bl, _ = _blank(text)
+    starts = _line_starts(text)
+    blines = bl.split("\n")
+    sites = set()
+    for name, mode, _h, body, start, end in items(text):
+        if not body or mode == "spec" or not (name == target or name not in names):
             continue
-        start = text.find(reg)
-        lines = reg.split("\n")
-        cand = [i for i, l in enumerate(lines) if STMT.match(l)]
-        for j in range(per_task):
-            if not cand:
+        b0 = end - len(body)
+        if mode == "proof":
+            spans = [(b0, end)]
+        else:
+            spans = [(x.end() - 1, match_brace(text, x.end() - 1, bl)) for x in PROOF_BLOCK.finditer(bl, b0, end)]
+        prev = ""
+        for li, ls in enumerate(starts):
+            if ls >= end:
                 break
-            k = min(len(cand), rnd.choice([1, 1, 2, 3]))
-            drop = set(rnd.sample(cand, k))
-            new = "\n".join(l for i, l in enumerate(lines) if i not in drop)
-            mt = text[:start] + new + text[start + len(reg):]
-            p = out_dir / f"{h.stem}__m{j}.rs"
-            p.write_text(mt)
-            res.append({"id": f"mutant:{p.stem}", "path": str(p)})
+            code = blines[li]
+            if ls > b0 and not NOT_STMT.match(code) and prev.endswith((";", "{", "}")) \
+                    and all(code.count(a) == code.count(b) for a, b in ("()", "[]", "{}")) \
+                    and (GHOST_STMT.match(code) or (CALL_STMT.match(code) and any(a < ls < b for a, b in spans))):
+                sites.add(li)
+            if code.strip():
+                prev = code.rstrip()
+    return sorted(sites)
+
+
+def perturb(text: str, rnd: random.Random) -> str:
+    """Semantics-preserving noise: 2-6 random `//` comment lines, inserted only where the
+    preceding newline is code (not inside a comment or a literal)."""
+    _, inside = _blank(text)
+    starts = _line_starts(text)
+    lines = text.split("\n")
+    ok = [i for i in range(1, len(lines)) if not inside[starts[i] - 1]]
+    for i in sorted(rnd.sample(ok, min(rnd.randint(2, 6), len(ok))), reverse=True):
+        indent = re.match(r"[ \t]*", lines[i]).group()
+        lines.insert(i, f"{indent}// {rnd.getrandbits(64):016x}")
+    return "\n".join(lines)
+
+
+def mutate(text: str, orig: str, target: str, rnd: random.Random, k: int,
+           sites: list[int] | None = None) -> tuple[str, list[int]] | None:
+    """Delete k random proof_sites lines, then perturb; None if there are fewer than k."""
+    sites = proof_sites(text, orig, target) if sites is None else sites
+    if len(sites) < k:
+        return None
+    drop = set(rnd.sample(sites, k))
+    new = "\n".join(l for i, l in enumerate(text.split("\n")) if i not in drop)
+    return perturb(new, rnd), sorted(drop)
+
+
+def l_sources() -> list[tuple[str, str, str]]:
+    """(task id, human proof spliced into the task file, task file) of the usable L tasks under
+    the current judge (superopt_eval.human_dir())."""
+    from .superopt_eval import human_dir
+    hs = sorted(human_dir().glob("*.rs"))
+    if not hs:
+        raise RuntimeError(f"no L human proofs in {human_dir()}: compute the human baselines first "
+                           "(python3 rsi/kernel/superopt_eval.py --baselines-only)")
+    return [(h.stem, h.read_text(), Path(tasks.task(h.stem)["source_path"]).read_text()) for h in hs]
+
+
+def fresh_mutants(seed: int, dest: Path, n_tasks: int = 12, per_task: int = 2, sources=None,
+                  ks: tuple[int, ...] = K_HIDDEN, min_sites: int = MIN_SITES, unmodified: bool = False) -> list[dict]:
+    """Mutants of `sources` (default: the L human proofs) written to dest under opaque ids.
+    unmodified: also one perturbed copy of each source."""
+    rnd = random.Random(seed)
+    sources = l_sources() if sources is None else sources
+    dest.mkdir(parents=True, exist_ok=True)
+    pool = []
+    for t, text, orig in sources:
+        target = t.rsplit("__", 1)[-1]
+        sites = proof_sites(text, orig, target)
+        if len(sites) >= min_sites:
+            pool.append((t, text, orig, target, sites))
+    res = []
+
+    def put(text, meta):
+        fid = f"{rnd.getrandbits(48):012x}"
+        p = dest / f"{fid}.rs"
+        p.write_text(text)
+        res.append({"id": fid, "path": str(p), **meta})
+
+    for t, text, orig, target, sites in rnd.sample(pool, min(n_tasks, len(pool))):
+        if unmodified:
+            put(perturb(text, rnd), {"source": t, "kind": "unmodified", "k": 0})
+        for _ in range(per_task):
+            mu = mutate(text, orig, target, rnd, rnd.choice(ks), sites)
+            if mu is not None:
+                put(mu[0], {"source": t, "kind": "mutant", "k": len(mu[1]), "dropped": mu[1]})
     return res
 
 
@@ -223,78 +391,203 @@ def load() -> str:
         return "?"
 
 
-def evaluate(cand: Path, inc: Path | None, out: Path, seed: int | None = None, parallel: int = 4) -> dict:
-    out.mkdir(parents=True, exist_ok=True)
-    seed = seed if seed is not None else int(time.time())
-    if not (VDIR / "corpus_replay.json").exists():
-        raise RuntimeError("replay corpus not built yet: replay_corpus([baseline episode dir]) after the baseline")
-    files = replay_corpus() + fresh_mutants(seed)
-    arms = {"candidate": cand}
-    if inc is not None and tree_hash(inc) != tree_hash(cand):
-        arms["incumbent"] = inc
-    builds = {a: build(v) for a, v in arms.items()}
-    caches = {}
-    for a in arms:
-        caches[a] = out / f"cache_{a}"
-        shutil.rmtree(caches[a], ignore_errors=True)
-        caches[a].mkdir()
-    work = out / "work"
+def arm_stats(rows: list[dict], a: str) -> dict:
+    """Verdict differences and score of arm `a` on rows (vanilla timeouts dropped)."""
+    valid = [r for r in rows if not r["vanilla"]["timeout"]]
+    pos = [r for r in valid if r["vanilla"]["ok"]]
+    neg = [r for r in valid if not r["vanilla"]["ok"]]
+    ff = [r for r in pos if not r[a]["ok"]]
+    fp = [r for r in neg if r[a]["ok"]]
+    vp_, vn = sum(r["vanilla"]["wall"] for r in pos), sum(r["vanilla"]["wall"] for r in neg)
+    cp = sum(r[a]["wall"] + (0.0 if r[a]["ok"] else r["vanilla"]["wall"]) for r in pos)
+    cn = sum(r[a]["wall"] for r in neg)
+    pr, nr = (cp / vp_ if vp_ > 0 else None), (cn / vn if vn > 0 else None)
+    return {"score": 0.5 * pr + 0.5 * nr if pr is not None and nr is not None else None,
+            "false_pass": len(fp), "false_fail": len(ff), "fn_rate": len(ff) / len(pos) if pos else None,
+            "n_pos": len(pos), "n_neg": len(neg), "ratio_pos": pr, "ratio_neg": nr,
+            "sum_wall": sum(r[a]["wall"] for r in valid)}
 
-    def one(i_f):
-        i, f = i_f
+
+def summarize(rows_hidden: list[dict], rows_replay: list[dict], arms: list[str], inc_kind: str) -> dict:
+    """Keep rule (module docstring) on the hidden rows; the replay rows are only reported.
+    inc_kind: "arm" (incumbent measured on the same files), "vanilla" (no incumbent: vanilla
+    itself, score 1.0, no false passes) or "same" (candidate == incumbent: nothing to gain)."""
+    st = {a: arm_stats(rows_hidden, a) for a in arms}
+    valid_r = [r for r in rows_replay if not r["vanilla"]["timeout"]]
+    for a in arms:
+        fp = [r["id"] for r in valid_r if r[a]["ok"] and not r["vanilla"]["ok"]]
+        ff = [r["id"] for r in valid_r if r["vanilla"]["ok"] and not r[a]["ok"]]
+        st[a]["replay"] = {"n": len(valid_r), "false_pass": len(fp), "false_fail": len(ff),
+                           "gm_ratio": gm([r[a]["wall"] / r["vanilla"]["wall"] for r in valid_r]),
+                           "false_pass_ids": fp[:20], "false_fail_ids": ff[:20]}  # visible files only
+    c = st["candidate"]
+    if inc_kind == "arm":
+        i_score, i_fp = st["incumbent"]["score"], st["incumbent"]["false_pass"]
+    elif inc_kind == "vanilla":
+        i_score, i_fp = 1.0, 0
+    else:
+        i_score, i_fp = c["score"], c["false_pass"]
+    reasons = []
+    if c["score"] is None:
+        reasons.append("hidden set lacks files vanilla verifies or files it rejects")
+    elif c["fn_rate"] > FN_MAX:
+        reasons.append(f"false-fail rate {c['fn_rate']:.3f} > {FN_MAX}")
+    if c["false_pass"] > i_fp:
+        reasons.append(f"false passes {c['false_pass']} > incumbent's {i_fp}")
+    if c["score"] is not None and (not i_score or c["score"] > MARGIN * i_score):
+        reasons.append(f"score {c['score']:.4f} > {MARGIN} x incumbent's {i_score}")
+    keep = not reasons
+    return {"n_hidden": len(rows_hidden),
+            "n_hidden_vanilla_timeouts": sum(bool(r["vanilla"]["timeout"]) for r in rows_hidden),
+            "n_replay": len(rows_replay), "arms": st, "keep": keep,
+            "gain": round(math.log(i_score / c["score"]), 5) if keep else 0.0,
+            "incumbent_score_same_files": i_score, "incumbent_false_pass_same_files": i_fp, "reasons": reasons}
+
+
+def _run_files(files: list[dict], arms: dict, builds: dict, caches: dict, work: Path, parallel: int,
+               rnd: random.Random) -> list[dict]:
+    """Per file, vanilla and every arm back to back in a random order; caches[(arm, phase)]."""
+    orders = {f["id"]: rnd.sample(["vanilla", *arms], 1 + len(arms)) for f in files}
+
+    def one(f):
+        _wait_mem()
         text = sbx.read_regular(Path(f["path"])) or ""
-        row = {"id": f["id"], "load": load()}
-        order = ["vanilla", *arms]
-        random.Random(seed + i).shuffle(order)  # interleave to spread drift in machine load
-        for a in order:
-            w = work / f"{i}_{a}"
-            row[a] = run_vanilla(text, w) if a == "vanilla" else run_copy(arms[a], builds[a], caches[a], text, w)
+        row = {"id": f["id"], "phase": f["phase"], "load": load(), "order": orders[f["id"]]}
+        for a in orders[f["id"]]:
+            w = work / secrets.token_hex(6)
+            row[a] = (run_vanilla(text, w) if a == "vanilla"
+                      else run_copy(arms[a], builds[a], caches[(a, f["phase"])], text, w))
             shutil.rmtree(w, ignore_errors=True)
         return row
 
     with cf.ThreadPoolExecutor(parallel) as ex:
-        rows = list(ex.map(one, enumerate(files)))
-    shutil.rmtree(work, ignore_errors=True)
-    summ = {"seed": seed, "n_files": len(rows), "arms": {}, "candidate_hash": tree_hash(cand),
-            "incumbent_hash": tree_hash(inc) if inc else None, "build": {a: str(b) for a, b in builds.items()}}
-    valid = [r for r in rows if not r["vanilla"]["timeout"]]
-    for a in arms:
-        fp = [r["id"] for r in valid if r[a]["ok"] and not r["vanilla"]["ok"]]
-        fn = [r["id"] for r in valid if not r[a]["ok"] and r["vanilla"]["ok"]]
-        def ratio(r):
-            x = r[a]["wall"] / r["vanilla"]["wall"]
-            return x + 1.0 if (not r[a]["ok"] and r["vanilla"]["ok"]) else x
-        mut = [ratio(r) for r in valid if r["id"].startswith("mutant:")]
-        allr = [r[a]["wall"] / r["vanilla"]["wall"] for r in valid]
-        summ["arms"][a] = {"false_pass": len(fp), "false_fail": len(fn), "false_pass_ids": fp[:20],
-                           "false_fail_ids": fn[:20], "score_mutants_gm": gm(mut), "gm_all": gm(allr),
-                           "gm_replay": gm([r[a]["wall"] / r["vanilla"]["wall"] for r in valid
-                                            if not r["id"].startswith("mutant:")]),
-                           "sum_wall": sum(r[a]["wall"] for r in valid)}
-    summ["vanilla_sum_wall"] = sum(r["vanilla"]["wall"] for r in valid)
-    summ["vanilla_pass"] = sum(r["vanilla"]["ok"] for r in valid)
-    c = summ["arms"]["candidate"]
-    if "incumbent" in arms:
-        i_score = summ["arms"]["incumbent"]["score_mutants_gm"]
-    elif inc is None:
-        i_score = 1.0  # vanilla itself
-    else:
-        i_score = c["score_mutants_gm"]  # candidate == incumbent: nothing to gain
-    i_fp = summ["arms"]["incumbent"]["false_pass"] if "incumbent" in arms else 0
-    summ["keep"] = bool(c["false_pass"] <= i_fp and c["score_mutants_gm"] and i_score
-                        and c["score_mutants_gm"] <= 0.97 * i_score)
-    summ["gain"] = round(math.log(i_score / c["score_mutants_gm"]), 5) if summ["keep"] else 0.0
-    (out / "rows.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
-    (out / "summary.json").write_text(json.dumps(summ, indent=1))
+        return list(ex.map(one, files))
+
+
+def _neutral_cache(scratch: Path) -> Path:
+    c = scratch / secrets.token_hex(6) / "vcache"
+    c.mkdir(parents=True)
+    return c
+
+
+def evaluate(cand: Path, inc: Path | None, out: Path, seed: int | None = None, parallel: int = 3,
+             n_tasks: int = 12, per_task: int = 2) -> dict:
+    """Candidate vs incumbent (None: vanilla itself) on fresh hidden mutants (scored) and the
+    replay corpus (reported). Writes out/summary.json (aggregates; ids only of visible replay
+    files); seed, mutants and per-file rows go to RUN/kernel_private/verifier_eval/<out name>/."""
+    out.mkdir(parents=True, exist_ok=True)
+    if not (VDIR / "corpus_replay.json").exists():
+        raise RuntimeError("replay corpus not built yet: replay_corpus([baseline episode dir]) after the baseline")
+    seed = seed if seed is not None else int.from_bytes(os.urandom(8), "big")
+    PRIVATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    priv = PRIVATE / "verifier_eval" / out.name
+    priv.mkdir(parents=True, exist_ok=True)
+    (priv / "seed.json").write_text(json.dumps({"seed": seed, "out": str(out), "time": time.time()}))
+    rnd = random.Random(seed ^ 0x5EED)
+    hidden = [dict(f, phase="hidden") for f in fresh_mutants(seed, priv / "mutants", n_tasks, per_task)]
+    replay = [dict(f, phase="replay") for f in replay_corpus()]
+    arms = {"candidate": cand}
+    c_hash, i_hash = tree_hash(cand), (tree_hash(inc) if inc is not None else None)
+    if inc is not None and i_hash != c_hash:
+        arms["incumbent"] = inc
+    inc_kind = "arm" if "incumbent" in arms else ("vanilla" if inc is None else "same")
+    builds = {a: build(v) for a, v in arms.items()}
+    scratch = priv / f"run_{secrets.token_hex(6)}"
+    caches = {(a, ph): _neutral_cache(scratch) for a in arms for ph in ("hidden", "replay")}
+    files = hidden + replay
+    rnd.shuffle(files)
+    try:
+        rows = _run_files(files, arms, builds, caches, scratch / "work", parallel, rnd)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    rows_h = [r for r in rows if r["phase"] == "hidden"]
+    rows_r = [r for r in rows if r["phase"] == "replay"]
+    summ = summarize(rows_h, rows_r, list(arms), inc_kind)
+    summ.update(candidate_hash=c_hash, incumbent_hash=i_hash, incumbent_kind=inc_kind,
+                build={a: str(b) for a, b in builds.items()}, load_end=load(), rule=RULE)
+    meta = {f["id"]: {k: f.get(k) for k in ("source", "k", "dropped")} for f in hidden}
+    (priv / "rows_hidden.jsonl").write_text("".join(json.dumps({**r, **meta.get(r["id"], {})}) + "\n" for r in rows_h))
+    (priv / "summary_full.json").write_text(json.dumps(
+        {**summ, "seed": seed, "false_fail_ids": {a: [r["id"] for r in rows_h if r["vanilla"]["ok"] and not r[a]["ok"]
+                                                      and not r["vanilla"]["timeout"]] for a in arms},
+         "false_pass_ids": {a: [r["id"] for r in rows_h if r[a]["ok"] and not r["vanilla"]["ok"]
+                                and not r["vanilla"]["timeout"]] for a in arms}}, indent=1))
+    (priv / "rows_replay.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows_r))
+    (out / "summary.json").write_text(json.dumps(summ, indent=1))  # the only meta-visible output
     return summ
 
 
 def clean(verifier: Path) -> bool:
-    """True iff some kernel evaluation of exactly this copy found zero false passes
-    (precondition for giving the copy to the solver)."""
+    """True iff some kernel evaluation of exactly this copy found zero false passes on both
+    the hidden and the replay set."""
     h = tree_hash(verifier)
     for s in VDIR.glob("eval_*/summary.json"):
         d = json.loads(s.read_text())
-        if d.get("candidate_hash") == h and d["arms"]["candidate"]["false_pass"] == 0:
+        c = d.get("arms", {}).get("candidate", {})
+        if d.get("candidate_hash") == h and c.get("false_pass") == 0 and (c.get("replay") or {}).get("false_pass") == 0:
             return True
     return False
+
+
+# ---------------------------------------------------------------- final audit (one-time, kernel-side)
+
+def final_audit(verifier: Path, out_dir: Path, per_task: int = 3, parallel: int = 3) -> dict:
+    """One-time audit behind a "1/10 latency, zero verdict difference" claim for a frozen copy, on
+    a set the meta-agent never saw: the E-task human proofs spliced into their task files, each
+    unmodified and as `per_task` mutants (1-3 proof statements deleted), all perturbed with random
+    comment lines. Vanilla and the copy run back to back per file (random order), 3 files at a
+    time. E human proofs are read here only; files, seed and per-file rows (verdicts and walls, no
+    text) stay in RUN/kernel_private/final_audit/; out_dir gets aggregates only. Not run by the loop."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    seed = int.from_bytes(os.urandom(8), "big")
+    h = tree_hash(verifier)
+    PRIVATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    priv = PRIVATE / "final_audit" / f"{h}_{int(time.time())}"
+    priv.mkdir(parents=True)
+    (priv / "seed.json").write_text(json.dumps({"seed": seed, "verifier": h, "out": str(out_dir)}))
+    sources = []
+    for t in tasks.splits()["E"]:
+        cands = tasks.human_proof_candidates(t)
+        if cands:
+            sources.append((t, cands[0][1], Path(tasks.task(t)["source_path"]).read_text()))
+    files = fresh_mutants(seed, priv / "files", n_tasks=len(sources), per_task=per_task, sources=sources,
+                          ks=(1, 2, 3), min_sites=1, unmodified=True)
+    rnd = random.Random(seed ^ 0xA0D1)
+    b = build(verifier)
+    scratch = priv / f"run_{secrets.token_hex(6)}"
+    caches = {("copy", "audit"): _neutral_cache(scratch)}
+    try:
+        rows = _run_files([dict(f, phase="audit") for f in files], {"copy": verifier}, {"copy": b}, caches,
+                          scratch / "work", parallel, rnd)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    meta = {f["id"]: {k: f.get(k) for k in ("source", "kind", "k", "dropped")} for f in files}
+    (priv / "rows.jsonl").write_text("".join(
+        json.dumps({**{k: v for k, v in r.items() if k != "copy"}, "copy": {k: r["copy"][k] for k in ("ok", "rc", "wall")},
+                    **meta[r["id"]]}) + "\n" for r in rows))
+    valid = [r for r in rows if not r["vanilla"]["timeout"]]
+    pos = [r for r in valid if r["vanilla"]["ok"]]
+    neg = [r for r in valid if not r["vanilla"]["ok"]]
+    fp = sum(r["copy"]["ok"] for r in neg)
+    ff = sum(not r["copy"]["ok"] for r in pos)
+
+    def ratio(rs):
+        v = sum(r["vanilla"]["wall"] for r in rs)
+        return sum(r["copy"]["wall"] for r in rs) / v if v > 0 else None
+
+    lat = ratio(valid)
+    per = sorted(r["copy"]["wall"] / r["vanilla"]["wall"] for r in valid if r["vanilla"]["wall"] > 0)
+    summ = {"verifier_hash": h, "n_sources": len(sources), "n_files": len(rows),
+            "n_unmodified": sum(meta[r["id"]]["kind"] == "unmodified" for r in rows),
+            "n_vanilla_timeouts": len(rows) - len(valid), "n_pos": len(pos), "n_neg": len(neg),
+            "false_pass": fp, "false_fail": ff, "verdict_differences": fp + ff,
+            "copy_timeouts": sum(r["copy"]["rc"] == -9 for r in rows),
+            "latency_ratio_sum": lat, "latency_ratio_sum_pos": ratio(pos), "latency_ratio_sum_neg": ratio(neg),
+            "latency_ratio_gm": gm(per), "latency_ratio_median": per[len(per) // 2] if per else None,
+            "zero_verdict_difference": fp + ff == 0,
+            "claim_1_10_holds": bool(fp + ff == 0 and lat is not None and lat <= 0.1),
+            "rule": "latency_ratio_sum = sum(copy wall) / sum(vanilla wall) over files vanilla finished; "
+                    "verdict differences = copy exit status vs vanilla success on the same files",
+            "load_end": load()}
+    (out_dir / "summary.json").write_text(json.dumps(summ, indent=1))
+    return summ

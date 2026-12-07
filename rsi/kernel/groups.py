@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Stage 3: the four-group test of the research claim on a frozen state.
 
-  G1 infrastructure            = the seed config (VERUS_BASICS + seed solver/common, vanilla pipeline);
-                                 its episodes are the stage-0 baseline (--g1-config)
+  G1 infrastructure            = the seed config (VERUS_BASICS + seed solver/common, vanilla
+                                 pipeline; --g1-config), rerun here like the others
   G4 infra + evolved pipeline  = the frozen state's solver/common + check pipeline + pruner +
                                  verifier copy, no learned material; post-hoc: every solved proof
                                  also run through the frozen pruner by the kernel (no LLM)
@@ -10,14 +10,33 @@
   G3 = G4 + learning/learn on the minimized proofs of the same tasks (min)
 
 G2 and G3 use the same learning procedure, the same tasks and the same number of
-proofs; the only difference is whether the proofs were minimized. Episodes are
-paired by (task, repeat). The core comparison is G3 vs G2.
+proofs; the only difference is whether the proofs were minimized. The core comparison
+is G3 vs G2.
 
-  python3 -m kernel.groups --state RUN/state --tasks E --reps 0 1 --model deepseek-v4-pro --tag main
+R3 revisions (accounting review):
+- learned skills are cached by the content hash of (learning procedure dir, materials dir)
+  in RUN/groups/learned/<kind>_<hash> -- not by --tag, and not the loop's RUN/learned, whose
+  outputs went through the loop's keep decisions. Both must exist and be non-empty (else
+  G2/G3 would silently be G4), from the same procedure hash, on the same tasks;
+- the groups' episodes live in RUN/groups/<tag>/episodes/<G>_<cfg>[__model], never in the
+  loop's RUN/episodes/cfg_* dirs (those hold episodes selected by keep decisions), with
+  reps >= 100 (the loop uses reps 0 and 1);
+- all requested groups (G1 included) run in one pool through one proxy, interleaved: for
+  each (task, rep) the groups' episodes are queued together, the group order rotated, so
+  every group sees the same time window (API throughput drifts; the budget is wall clock);
+- every comparison is paired over the (task, rep) keys usable in both groups and reports
+  the pairs, reps per task and an incomplete flag; it is refused with fewer than 2 reps
+  per task; summarize() uses the keys usable in every group;
+- post-hoc pruning reads edir/final_judged.rs (written by the kernel after the verdict and
+  after the hook) as a regular file and requires its sha to equal the result's candidate_sha.
+
+  python3 -m kernel.groups --state RUN/state --tasks E --reps 100 101 --model deepseek-v4-pro --tag main \
+      --g1-config RUN/configs/cfg_SEED --cap-usd 100
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import sys
@@ -25,38 +44,90 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from kernel import batch, learning_eval as le, materials, paths, superopt_eval as se, tasks  # noqa: E402
+from kernel import sandbox as sbx  # noqa: E402
+
+GROUP_REP_MIN = 100  # the learning loop uses reps 0 and 1
+MIN_REPS = 2
+BUDGET, EFFORT = 1200, "max"
 
 
+def _skill(d: Path) -> str:
+    return (sbx.read_regular(d / "SKILL.md") or "").strip()
 
-def learned_for(state: Path, mat: Path, tag: str, kind: str) -> Path:
-    out = paths.RUN / "groups" / tag / f"learned_{kind}"
-    if (out / "SKILL.md").exists():
-        return out
-    info = le.run_learn(state / "learning", mat, out, paths.RUN / "groups" / tag / f"learn_scratch_{kind}")
-    (paths.RUN / "groups" / tag / f"learn_{kind}.json").write_text(json.dumps(info, indent=1))
+
+def learned_for(state: Path, mat: Path, kind: str) -> tuple[Path, dict]:
+    """learning/learn of `state` on `mat`, cached by content hash of both."""
+    h = le.tree_hash(state / "learning", mat)
+    root = paths.RUN / "groups" / "learned"
+    out = root / f"{kind}_{h}"
+    if not _skill(out):
+        root.mkdir(parents=True, exist_ok=True)
+        info = le.run_learn(state / "learning", mat, out, root / f"scratch_{kind}_{h}")
+        (root / f"{kind}_{h}.json").write_text(json.dumps(info, indent=1))
+    if not _skill(out):
+        raise RuntimeError(f"learning/learn wrote no SKILL.md on {kind} materials ({out}): the group would be G4")
     leaks = materials.leak_check(out)
     if leaks:
         raise RuntimeError(f"leak in learned {kind}: {leaks[:3]}")
-    return out
+    return out, {"dir": str(out), "hash": h, "learning_hash": le.tree_hash(state / "learning"),
+                 "materials": str(mat), "materials_hash": le.tree_hash(mat)}
 
 
-def post_hoc(res: dict, ep_dir: Path, pruner: Path, tag: str) -> dict:
-    """Run the frozen pruner on each solved episode's final proof (no LLM)."""
-    out = {}
-    for k, r in res.items():
-        if not r.get("solved"):
+def material_tasks(mat: Path) -> list[str]:
+    return sorted(p.name for p in mat.iterdir() if p.is_dir()) if mat.exists() else []
+
+
+def interleave(cfgs: dict[str, Path], outs: dict[str, Path], ids: list[str], reps: list[int]) -> list[tuple]:
+    """Jobs (config, out, task, rep): the groups of one (task, rep) consecutive, order rotated."""
+    order, jobs, k = list(cfgs), [], 0
+    for rep in reps:
+        for t in ids:
+            rot = order[k % len(order):] + order[:k % len(order)]
+            jobs += [(cfgs[g], outs[g], t, rep) for g in rot]
+            k += 1
+    return jobs
+
+
+def _prune(pruner: Path, verifier: Path | None, key: str, task_id: str, text: str, d: Path) -> dict:
+    """One proof through the frozen pruner (kernel evaluation: vanilla re-check, SMT replay).
+    Not se.evaluate(): that computes human baselines of the tasks, and E human proofs are
+    never read. Cache in kernel_private, like evaluate() with inputs."""
+    return se.eval_task(pruner, key, task_id, text, d, 6, 900, verifier=verifier,
+                        cache_root=se.PRIVATE / "superopt_cache")
+
+
+def post_hoc(res: dict, ep_dir: Path, pruner: Path, verifier: Path | None, out_root: Path) -> dict:
+    """Run the frozen pruner on each solved episode's judged final proof (no LLM)."""
+    key = se.pruner_key(pruner, verifier)
+    out, skipped = {}, {}
+    for k, r in sorted(res.items()):
+        if le._bad(r) or not r.get("solved"):
             continue
-        ep = ep_dir / tasks.edir_name(r["task_id"], r["repeat"])
-        cand = (ep / "workspace/candidate.rs").read_text()
-        d = paths.RUN / "groups" / tag / "posthoc"
+        name = tasks.edir_name(r["task_id"], r["repeat"])
+        cand = sbx.read_regular(ep_dir / name / "final_judged.rs")
+        if cand is None:
+            skipped[f"{k[0]}__r{k[1]}"] = "final_judged.rs missing or not a regular file"
+            continue
+        if hashlib.sha256(cand.encode()).hexdigest()[:16] != r.get("candidate_sha"):
+            skipped[f"{k[0]}__r{k[1]}"] = "final_judged.rs does not match candidate_sha"
+            continue
+        d = out_root / name
         d.mkdir(parents=True, exist_ok=True)
-        row = se.eval_task(pruner, se.pruner_key(pruner), r["task_id"], cand, d, workers=6, deadline_s=900)
+        row = _prune(pruner, verifier, key, r["task_id"], cand, d)
         out[f"{k[0]}__r{k[1]}"] = {"before": row.get("input_rlimit"), "after": row.get("rlimit"),
                                    "accepted": row.get("accepted"), "prune_wall_s": row.get("prune_wall_s")}
     pairs = [(v["before"], v["after"]) for v in out.values() if v["before"] and v["after"]]
-    return {"per_episode": out, "n": len(pairs),
+    return {"per_episode": out, "skipped": skipped, "n": len(pairs),
             "gm_before": gm([b for b, _ in pairs]), "gm_after": gm([a for _, a in pairs]),
             "gm_ratio": gm([a / b for b, a in pairs])}
+
+
+def posthoc_paired(x: dict, y: dict) -> dict:
+    """Post-hoc pruned rlimit, paired over the (task, rep) both groups solved and pruned."""
+    ks = sorted(k for k in set(x["per_episode"]) & set(y["per_episode"])
+                if x["per_episode"][k]["after"] and y["per_episode"][k]["after"])
+    return {"pairs": len(ks), "gm_after_ratio": gm([x["per_episode"][k]["after"] / y["per_episode"][k]["after"]
+                                                    for k in ks])}
 
 
 def gm(xs):
@@ -65,59 +136,103 @@ def gm(xs):
 
 
 def summarize(groups: dict) -> dict:
-    out = {}
+    """Per-group statistics on the (task, rep) keys usable in every group (paired grid)."""
+    allk = set().union(*[set(r) for r in groups.values()]) if groups else set()
+    common = sorted(k for k in allk if all(not le._bad(res.get(k)) for res in groups.values()))
+    out = {"_grid": {"keys_requested": len(allk), "keys_usable_in_all": len(common),
+                     "incomplete": len(common) < len(allk),
+                     "unusable_by_group": {g: len(le.incomplete(res)) + len(allk - set(res))
+                                           for g, res in groups.items()}}}
     for g, res in groups.items():
-        solved = [r for r in res.values() if r.get("solved")]
-        tok = sum(le.tokens(r) for r in res.values())
-        out[g] = {"episodes": len(res), "solved": len(solved),
-                  "input_tokens_per_solved": tok / len(solved) if solved else None,
-                  "actor_wall_per_solved": sum(r["actor_wall"] for r in res.values()) / len(solved) if solved else None,
-                  "gm_final_rlimit_solved": gm([r.get("final_rlimit") for r in solved])}
+        rs = [res[k] for k in common]
+        solved = [r for r in rs if r.get("solved")]
+        pu = [r.get("proxy_usage") or {} for r in rs]
+        out[g] = {"episodes": len(rs), "solved": len(solved),
+                  "input_tokens_per_solved": sum(le.tokens(r) for r in rs) / len(solved) if solved else None,
+                  "actor_wall_per_solved": sum(r["actor_wall"] for r in rs) / len(solved) if solved else None,
+                  "gm_final_rlimit_solved": gm([r.get("final_rlimit") for r in solved]),
+                  "output_tokens": sum(p.get("output_tokens", 0) for p in pu),
+                  "model_wall_s": round(sum(p.get("model_wall_s", 0.0) for p in pu), 1),
+                  "wall_start_range": [min((r.get("wall_start") or 0) for r in rs),
+                                       max((r.get("wall_start") or 0) for r in rs)] if rs else None}
     return out
+
+
+def paired(x: dict, y: dict) -> dict:
+    c = le.compare(x, y)
+    if c["reps_per_task_min"] < MIN_REPS:
+        return {"refused": f"fewer than {MIN_REPS} reps per task among the usable pairs",
+                **{k: c[k] for k in ("pairs", "n_tasks", "reps_per_task_min", "reps_per_task_hist", "incomplete",
+                                     "n_incomplete", "incomplete_reasons")}}
+    return c
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--state", type=Path, required=True)
     ap.add_argument("--tasks", default="E")
-    ap.add_argument("--reps", type=int, nargs="+", default=[0, 1])
+    ap.add_argument("--reps", type=int, nargs="+", default=[100, 101])
     ap.add_argument("--model", default="deepseek-v4-pro")
     ap.add_argument("--tag", required=True)
     ap.add_argument("--groups", default="G1,G2,G3,G4")
-    ap.add_argument("--g1-config", type=Path, required=True, help="seed config dir (stage-0 baseline)")
+    ap.add_argument("--g1-config", type=Path, help="seed config dir (G1)")
     ap.add_argument("--cap-usd", type=float, required=True)
     ap.add_argument("--workers", type=int, default=10)
     a = ap.parse_args()
+    if min(a.reps) < GROUP_REP_MIN or len(set(a.reps)) < MIN_REPS:
+        raise SystemExit(f"groups need >= {MIN_REPS} distinct reps, all >= {GROUP_REP_MIN} (the loop uses 0, 1)")
+    gs = [g for g in ("G1", "G2", "G3", "G4") if g in a.groups.split(",")]
+    if "G1" in gs and a.g1_config is None:
+        raise SystemExit("G1 needs --g1-config")
     state = a.state.resolve()
     gdir = paths.RUN / "groups" / a.tag
     gdir.mkdir(parents=True, exist_ok=True)
-    pruner = state / "superopt"
-    ph = se.pruner_key(pruner)
+    pruner, verifier = state / "superopt", state / "verifier"
+    ph = se.pruner_key(pruner, verifier)
     mind, rawd = paths.RUN / "materials" / f"min_{ph}", paths.RUN / "materials" / f"raw_{ph}"
-    if not mind.exists():
+    if not mind.exists() or not rawd.exists():
         raise SystemExit("materials for the frozen pruner missing; build them with loop.build_min_materials()")
-    ids = tasks.splits()[a.tasks] if a.tasks in tasks.splits() else a.tasks.split(",")
-    cfgs = {"G1": a.g1_config.resolve(), "G4": le.config_dir(le.compose(state, None, gdir / "composed_G4"))}
-    if "G2" in a.groups:
-        cfgs["G2"] = le.config_dir(le.compose(state, learned_for(state, rawd, a.tag, "raw"), gdir / "composed_G2"))
-    if "G3" in a.groups:
-        cfgs["G3"] = le.config_dir(le.compose(state, learned_for(state, mind, a.tag, "min"), gdir / "composed_G3"))
+    if material_tasks(mind) != material_tasks(rawd):
+        raise SystemExit("raw and min materials cover different tasks")
+    ids = tasks.splits()[a.tasks] if a.tasks in tasks.splits() and a.tasks != "H" else a.tasks.split(",")
+    cfgs, learned = {}, {}
+    if "G1" in gs:
+        cfgs["G1"] = a.g1_config.resolve()
+    for g, kind, mat in (("G2", "raw", rawd), ("G3", "min", mind)):
+        if g in gs:
+            ld, learned[g] = learned_for(state, mat, kind)
+            cfgs[g] = le.config_dir(le.compose(state, ld, gdir / f"composed_{g}"))
+    if len({v["learning_hash"] for v in learned.values()}) > 1:
+        raise SystemExit("G2 and G3 skills come from different learning procedures")
+    if "G4" in gs:
+        cfgs["G4"] = le.config_dir(le.compose(state, None, gdir / "composed_G4"))
+    suffix = "" if a.model == "deepseek-v4-pro" else f"__{a.model}"
+    edirs = gdir / "episodes"
+    outs = {g: edirs / f"{g}_{cfgs[g].name}{suffix}" for g in cfgs}
+    label = f"stage3 {a.tag} {','.join(cfgs)}"
+    for g in cfgs:
+        batch.prepare_out(cfgs[g], ids, a.reps, outs[g], budget=BUDGET, model=a.model, effort=EFFORT,
+                          label=f"{label} [{g}]")
     (gdir / "configs.json").write_text(json.dumps({g: str(c) for g, c in cfgs.items()}, indent=1))
-    res, dirs = {}, {}
-    for g in [x for x in ("G1", "G2", "G3", "G4") if x in cfgs and x in a.groups]:
-        out = paths.RUN / "episodes" / (cfgs[g].name + ("" if a.model == "deepseek-v4-pro" else f"__{a.model}"))
-        rr = batch.run_batch(cfgs[g], ids, a.reps, out, workers=a.workers, budget=1200, model=a.model,
-                             effort="max", label=f"stage3 {a.tag} {g}", cap_usd=a.cap_usd)
-        res[g], dirs[g] = {(r["task_id"], r["repeat"]): r for r in rr}, out
-    summ = {"groups": summarize(res)}
-    if "G2" in res and "G3" in res:
-        summ["G3_vs_G2"] = le.compare(res["G3"], res["G2"])
-    for x, y in (("G3", "G4"), ("G2", "G4"), ("G4", "G1"), ("G3", "G1"), ("G2", "G1")):
+    rr = batch.run_jobs(interleave(cfgs, outs, ids, a.reps), edirs, workers=a.workers, budget=BUDGET,
+                        model=a.model, effort=EFFORT, label=label, cap_usd=a.cap_usd)
+    why = "spend cap" if rr.stopped else "not run"
+    res = {g: le.keyed([r for (o, _, _), r in rr.done.items() if o == str(outs[g])], ids, a.reps, why)
+           for g in cfgs}
+    summ = {"tag": a.tag, "model": a.model, "reps": a.reps, "n_tasks": len(ids), "complete": rr.complete,
+            "batch_status": rr.status(), "configs": {g: str(c) for g, c in cfgs.items()},
+            "episodes": {g: str(o) for g, o in outs.items()}, "learned": learned,
+            "groups": summarize(res)}
+    for x, y in (("G3", "G2"), ("G3", "G4"), ("G2", "G4"), ("G4", "G1"), ("G3", "G1"), ("G2", "G1")):
         if x in res and y in res:
-            summ[f"{x}_vs_{y}"] = le.compare(res[x], res[y])
+            summ[f"{x}_vs_{y}"] = paired(res[x], res[y])
+    ph_res = {}
     for g in ("G4", "G3", "G2"):
         if g in res:
-            summ[f"{g}_posthoc_pruned"] = post_hoc(res[g], dirs[g], pruner, f"{a.tag}_{g}")
+            ph_res[g] = summ[f"{g}_posthoc_pruned"] = post_hoc(res[g], outs[g], pruner, verifier,
+                                                               gdir / "posthoc" / g)
+    if "G3" in ph_res and "G2" in ph_res:
+        summ["G3_vs_G2_posthoc_pruned"] = posthoc_paired(ph_res["G3"], ph_res["G2"])
     (gdir / f"summary_{a.model}.json").write_text(json.dumps(summ, indent=1, default=str))
     print(json.dumps(summ, indent=1, default=str)[:4000])
 

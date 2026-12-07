@@ -2,16 +2,19 @@
 """Proof-cost pruner (mutable object of the superoptimization loop).
 
 Contract with the kernel evaluator (do not change the interface):
-  prune ORIG.rs PROOF.rs TASK_ID OUT.rs
+  prune ORIG.rs PROOF.rs TARGET_FN OUT.rs
     ORIG.rs   task file with the target proof removed (the spec reference)
     PROOF.rs  a verifying proof of the task (human-written, or an agent's)
-    TASK_ID   task id; its last `__` component is the target function name
+    TARGET_FN the target function's name (the kernel does not reveal the task id;
+              for compatibility, a value containing `__` is split on its last `__`)
     OUT.rs    write the best proof found; write early and overwrite as you improve
   env PRUNE_WORKERS (max parallel Verus processes), PRUNE_DEADLINE (unix time;
   the process is killed then and OUT.rs as it is counts), TMPDIR (scratch).
 The kernel accepts OUT.rs only if vanilla Verus verifies it and verify_proof
 says it is a proof-only change of ORIG.rs; otherwise the task counts as PROOF.rs
-(ratio 1.0). Cost = exact rlimit (SMT replay, seed 0), confirmed on seeds 1-2.
+(ratio 1.0). Cost = exact rlimit (SMT replay), mean over two random Z3 seeds chosen
+by the kernel (not seed 0), measured the same way for the input, the output and the
+human baseline.
 
 Seed version (round 0): the e4 pipeline of the 2026-12-06 round, unchanged
 (hide/reveal premise selection + delta-debugging deletion + spinoff, greedy
