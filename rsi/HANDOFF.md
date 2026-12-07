@@ -19,6 +19,20 @@
 - **验证器副本的起点**：上一阶段 dev 树（E3–E12，env 开关）的改动已导出为 `verus-speed/patches/verus-dev-bb1f342-E3-E12.patch`（提交 8e80d27），dev 树以只读方式提供给元 agent 和构建沙箱（`VSL_VERUS_SRC_DEV`）。原始工作树不动。
 - **Ultracode**：本会话现在收到了系统确认，之后的实质性任务（审核、复盘、诊断）用 Workflow 编排。
 
+## 资源规则（2026-12-07 约 03:30 起，发起会话转达用户要求，任务说明里也已加上）
+
+此前一共开了约 122 个 agent，触发了 Claude 的 5 小时上限。从此按下面执行：
+
+1. 不再默认用 Workflow。只有确实需要并行时才用，单个 workflow 不超过 3 个 agent。
+2. 我自己起的 subagent，同时最多 2 个。读日志、汇总、格式化这类机械任务用低推理强度；能用脚本做的不用 LLM。
+3. 元 agent 的 `claude -p` 和我用的是同一份额度：
+   - 同时只跑 1 个，duel 的两臂改为先后跑；
+   - 给它的输入用脚本生成的摘要和剖析数据（`RUN/digest/`），不给整份原始日志；
+   - 每轮记录调用次数和耗时（写进轮次记录）；
+   - 推理强度保持 xhigh 不变。
+4. 碰到额度上限时，不要马上批量重试。等待重置期间先做不需要 LLM 的工作：跑 Verus、评测剪枝器、跑 DeepSeek episode。
+5. R3 审核停在半途（5 个视角的发现者都已完成，65 条发现中 34 条已由两名怀疑者确认）。未核实的 31 条由我读代码核实，不再起新的审核者。之后的阶段审核只保留两个视角：判定和作弊漏洞、人写证明泄露。其他视角留到阶段结束时合并做一次。
+
 ## 关键决定（附理由）
 
 1. **任务划分（冻结在 `rsi/kernel/splits.json`）**
@@ -56,6 +70,9 @@
     - 同时放开 `spinoff_prover`、`rlimit(N)` 的增删改，以及不与已有名字冲突的新 `spec fn`。理由：这些都不削弱证明（新 spec fn 只能被新证明代码使用，不改原 spec），而人写证明大量用到它们，旧判定拒掉了 L 中 14 个人写证明里的一部分，超优化集因此偏小。
     - 剩余已知缺口（子代理自报）：新 trait import 改变方法解析、转义清单是黑名单、遮蔽判断按文本 mod 块近似作用域、原文自定义宏只追踪含转义 token 的。交给 R3 审核再核。
 17. **L 人写证明基线全部重算**：判定变了，旧缓存（`superopt_cache/human_stale_pre3f8adcd/`）作废。理由：缓存键不含判定版本，旧结果既可能漏收（rlimit/spinoff）也可能误收。
+    - 结果（`RUN/superopt/human_baseline_L.log`）：24 个 L 任务里 12 个可用于超优化（旧判定下 10 个）。新增 AC lemma_always_each_vrs…、NR step_MapNoOp…。
+    - 不可用的 12 个：4 个 NR mmu rl2 目标函数名不唯一，无法定位；5 个结构不合格（write_change、kill_running_thread、kill_scheduled_thread 改了 exec 代码，new_container_with_endpoint 含 `assume`，lemma_concurrent_trs 的 changed 模式新增的 spec fn 与已有函数重名）；3 个拼接后 Verus 不通过（step_MemOp_refines 缺 import，finish_unmap_and_release_lock、write_stutter）。
+    - 12 个任务偏少，超优化的数字按"每任务几何平均"报告，并给出逐任务表。
 18. **旧的 `RUN/baseline.json` 指向作废的基线 v1**，已移到 `RUN/audit/baseline_v1_aborted.json`，防止 loop 把它当作基线读入。
 
 ## DeepSeek 预算（$100，研究开始时 USD 余额 466.06）

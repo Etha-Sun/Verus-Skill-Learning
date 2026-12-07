@@ -53,17 +53,15 @@ def run_learn(learning: Path, mat: Path, out: Path, scratch: Path, timeout_s: in
     out.mkdir(parents=True)
     scratch.mkdir(parents=True, exist_ok=True)
     (scratch / "tmp").mkdir(exist_ok=True)
-    cmd = meta.sandbox(out, scratch, [learning, mat]) + [str(learning / "learn"), str(mat), str(out)]
-    env = {k: v for k, v in os.environ.items() if k != "DEEPSEEK_API_KEY"}
-    env.update(HOME=str(meta.CLAUDE_HOME), TMPDIR=str(scratch / "tmp"), VSL_HOME=str(paths.HOME),
-               PATH=f"{meta.CLAUDE_HOME}/.local/bin:{paths.NODE / 'bin'}:/usr/local/bin:/usr/bin:/bin")
     t0 = time.monotonic()
-    try:
-        p = subprocess.run(cmd, env=env, timeout=timeout_s, stdout=(scratch / "learn.log").open("w"),
-                           stderr=subprocess.STDOUT)
-        rc = p.returncode
-    except subprocess.TimeoutExpired:
-        rc = -9
+    # same sandbox as the meta-agent: allowlist network (Claude API only), kernel-made
+    # ~/.claude, whitelisted env, one claude-capable process at a time
+    with (scratch / "learn.log").open("w") as lg:
+        rc, denied = meta.run_sandboxed([str(learning / "learn"), str(mat), str(out)], out, scratch,
+                                        [learning, mat], stdout=lg, stderr=subprocess.STDOUT, timeout_s=timeout_s)
+    with meta.CALL_LOG.open("a") as f:
+        f.write(json.dumps({"t": time.strftime("%Y%m%dT%H%M%S"), "kind": "learn", "out": str(out), "rc": rc,
+                            "wall_s": round(time.monotonic() - t0, 1), "denied": len(denied)}) + "\n")
     bad = sbx.irregular(out)
     if bad:  # links / FIFOs written inside the sandbox could point at hidden host files
         shutil.rmtree(out)
@@ -72,24 +70,33 @@ def run_learn(learning: Path, mat: Path, out: Path, scratch: Path, timeout_s: in
             "irregular_removed": bad[:10]}
 
 
-def compose(state: Path, learned: Path | None, dest: Path) -> Path:
+def compose(state: Path, learned: Path | None, dest: Path, pipeline_from: Path | None = None) -> Path:
+    """Solver config: solver/common (+ learned skill) of `state`, and the evolved
+    pipeline (verifier/, superopt/) of `pipeline_from` (default: `state`). The learning
+    screen passes the incumbent config there, so that a learning change is compared
+    with the incumbent under the same pipeline (R3: otherwise pipeline changes made
+    since the incumbent's episodes would be credited to the learning change)."""
     if dest.exists():
         shutil.rmtree(dest)
     common = state / "solver/common"
-    for d in (common, learned, state / "verifier", state / "superopt"):
+    pipe = pipeline_from if pipeline_from is not None else state
+    for d in (common, learned, pipe / "verifier", pipe / "superopt"):
         if d is not None and sbx.irregular(d):
             raise PermissionError(f"non-regular files (symlinks, FIFOs) in {d}: {sbx.irregular(d)[:5]}")
-    shutil.copytree(common, dest, symlinks=True)
+    skip = shutil.ignore_patterns(".git", "__pycache__")
+    shutil.copytree(common, dest, symlinks=True, ignore=skip)
     skill = (common / "SKILL.md").read_text() if (common / "SKILL.md").exists() else ""
     if learned is not None and (learned / "SKILL.md").exists() and (learned / "SKILL.md").read_text().strip():
         skill = skill.rstrip() + "\n\n" + (learned / "SKILL.md").read_text()
     (dest / "SKILL.md").write_text(skill or "(no skill)\n")
     if learned is not None and (learned / "files").is_dir():
-        shutil.copytree(learned / "files", dest / "files", dirs_exist_ok=True)
+        shutil.copytree(learned / "files", dest / "files", dirs_exist_ok=True, symlinks=True, ignore=skip)
     # the evolved pipeline travels with the config: solver/common/check runs it
     for d in ("verifier", "superopt"):
-        if (state / d).is_dir():
-            shutil.copytree(state / d, dest / d, symlinks=True, ignore=shutil.ignore_patterns("__pycache__"))
+        if (pipe / d).is_dir():
+            shutil.copytree(pipe / d, dest / d, symlinks=True, ignore=skip)
+    if sbx.irregular(dest):
+        raise PermissionError(f"non-regular files in the composed config: {sbx.irregular(dest)[:5]}")
     return dest
 
 
@@ -101,7 +108,10 @@ def config_dir(composed: Path) -> Path:
     if leaks:  # nothing the solver gets may contain lines of evaluation-set human proofs
         raise PermissionError(f"solver config contains E human-proof lines: {leaks[:3]}")
     if not d.exists():
-        shutil.copytree(composed, d)
+        shutil.copytree(composed, d, symlinks=True)
+        if sbx.irregular(d):
+            shutil.rmtree(d)
+            raise PermissionError("non-regular files in the config copy")
     return d
 
 

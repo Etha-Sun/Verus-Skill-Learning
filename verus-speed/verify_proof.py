@@ -42,24 +42,16 @@ VERUS = CACHE / "toolchains/bb1f342/verus-release/verus"
 def structure(original: str, candidate: str) -> list[str]:
     """Problems that make the candidate not a proof-only change of the original.
 
-    Two structural checks with different blind spots are combined: lynette
-    `additions` (AST level) and the repository's proof guard
-    (scripts/proof_time/proof_guard.py: headers, spec bodies and proof-stripped
-    exec bodies unchanged). The candidate passes if either accepts it; trust
-    escapes and scope tricks are checked separately and always apply."""
+    The repository's proof guard (scripts/proof_time/proof_guard.py: headers
+    verbatim, spec bodies, proof-stripped exec bodies and all non-fn text
+    unchanged) must accept the candidate, and the trust-escape / scope scan must
+    find nothing. lynette `additions` is no longer consulted: it skips proof fn
+    signatures and drops whole if/else, while and block statements when it erases
+    ghost code, so exec code could be added unseen (R3 review, 2026-12-07)."""
     problems = escape_problems(original, candidate)
-    with tempfile.TemporaryDirectory(prefix="vproof_") as d:
-        o, c = Path(d) / "orig.rs", Path(d) / "cand.rs"
-        o.write_text(original)
-        c.write_text(candidate)
-        # `additions`, not `compare`: compare extracts pure Rust and so drops proof
-        # functions, including their requires/ensures.
-        p = subprocess.run([str(LYNETTE), "additions", str(o), str(c)], capture_output=True, text=True)
-    if p.returncode != 0:
-        guard_errors = guard_check(original, candidate, scan=False)
-        if guard_errors:
-            out = (p.stdout + p.stderr).strip()[-160:]
-            problems.append(f"not a proof-only change (lynette: {out}; guard: {guard_errors[:2]})")
+    guard_errors = guard_check(original, candidate, scan=False)
+    if guard_errors:
+        problems.append(f"not a proof-only change (guard: {guard_errors[:3]})")
     return problems
 
 

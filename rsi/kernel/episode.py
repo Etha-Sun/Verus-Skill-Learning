@@ -47,7 +47,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import paths
+from . import paths, tasks
 from . import sandbox as sbx
 
 sys.path.insert(0, str(paths.REPO / "verus-speed"))
@@ -264,7 +264,7 @@ def episode(task: dict, config_dir: Path, rep: int, out_dir: Path, *, budget: in
     import verify_proof as vp
     from smt_replay import cost as smt_cost
 
-    edir = out_dir / f"{task['task_id'][:100]}__r{rep}"
+    edir = out_dir / tasks.edir_name(task["task_id"], rep)
     if (edir / "result.json").exists():
         return json.loads((edir / "result.json").read_text())
     if edir.exists():

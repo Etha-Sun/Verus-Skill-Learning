@@ -183,7 +183,7 @@ def run_batch(config: Path, task_ids: list[str], reps: list[int], out: Path, *, 
 
     def one(job):
         t, r = job
-        edir = out / f"{t[:100]}__r{r}"
+        edir = out / tasks.edir_name(t, r)
         if (edir / "result.json").exists():
             res = json.loads((edir / "result.json").read_text())
             if res.get("kernel_hash") == ep.kernel_hash():
@@ -214,7 +214,7 @@ def run_batch(config: Path, task_ids: list[str], reps: list[int], out: Path, *, 
             res = ep.episode(tasks.task(t), config, r, out, budget=budget, model=model, effort=effort,
                              proxy=f"http://127.0.0.1:{port}")
             res["proxy_usage"] = proxy_usage(log, res["proxy_tag"])
-            (out / f"{t[:100]}__r{r}" / "result.json").write_text(json.dumps(res, indent=1))
+            (out / tasks.edir_name(t, r) / "result.json").write_text(json.dumps(res, indent=1))
             return res
         finally:
             with _lock:

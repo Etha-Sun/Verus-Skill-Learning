@@ -75,7 +75,7 @@ def read_regular(p: Path, limit: int = 20_000_000) -> str | None:
             os.close(fd)
 
 
-def irregular(d: Path, skip: tuple[str, ...] = (".git",)) -> list[str]:
+def irregular(d: Path, skip: tuple[str, ...] = ()) -> list[str]:
     """Entries under d that are neither regular files nor plain directories (symlinks,
     FIFOs, sockets, devices). Does not follow symlinks."""
     bad = []

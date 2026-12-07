@@ -46,7 +46,7 @@ def post_hoc(res: dict, ep_dir: Path, pruner: Path, tag: str) -> dict:
     for k, r in res.items():
         if not r.get("solved"):
             continue
-        ep = ep_dir / f"{r['task_id'][:100]}__r{r['repeat']}"
+        ep = ep_dir / tasks.edir_name(r["task_id"], r["repeat"])
         cand = (ep / "workspace/candidate.rs").read_text()
         d = paths.RUN / "groups" / tag / "posthoc"
         d.mkdir(parents=True, exist_ok=True)

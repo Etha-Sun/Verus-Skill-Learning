@@ -206,6 +206,9 @@ class Unbalanced(ValueError):
     pass
 
 
+_LOOP_CLAUSE = re.compile(r"\b(invariant_except_break|invariant_ensures|invariant|ensures|decreases)\b")
+
+
 def strip_proof(body: str) -> str:
     """Remove proof blocks and assert / ghost statements from an exec body.
     Scans run on a literal-masked copy; a ghost statement whose brackets do not
@@ -218,6 +221,31 @@ def strip_proof(body: str) -> str:
             break
         e = match_brace(s, m.end() - 1, ms)
         s = s[: m.start()] + s[e:]
+    # loop (and closure) specification clauses run from the keyword to the `{` of the
+    # body at bracket depth 0; they are proof code, so adding or changing an invariant
+    # is a proof-only change
+    while True:
+        ms = mask(s)
+        m = _LOOP_CLAUSE.search(ms)
+        if not m:
+            break
+        j, depth = m.end(), 0
+        while j < len(ms):
+            c = ms[j]
+            if c in "([":
+                depth += 1
+            elif c in ")]":
+                depth -= 1
+                if depth < 0:
+                    raise Unbalanced("unbalanced bracket in loop clause")
+            elif c == "{" and depth == 0:
+                break
+            elif c in ";}" and depth == 0:
+                raise Unbalanced("loop clause without a body")
+            j += 1
+        else:
+            raise Unbalanced("loop clause does not end")
+        s = s[: m.start()] + " " + s[j:]
     ms = mask(s)
     out = []
     i = 0
@@ -313,7 +341,7 @@ ESCAPE_ATTR_IDENTS = frozenset({
     "verus_enum_synthesize"})
 # macro invocations that pull in or generate code the scan cannot see
 ESCAPE_MACROS = frozenset({
-    "include", "include_str", "include_bytes", "macro_rules", "concat_idents", "asm",
+    "include", "include_str", "include_bytes", "env", "option_env", "macro_rules", "concat_idents", "asm",
     "global_asm", "naked_asm", "verus", "verus_keep_ghost", "verus_erase_ghost",
     "fndecl", "state_machine", "tokenized_state_machine", "tokenized_state_machine_vstd",
     "struct_with_invariants"})
@@ -676,6 +704,21 @@ def outside(text: str, its) -> str:
     return norm(_drop_uses("".join(parts)))
 
 
+def _drop_query_attrs(s: str) -> str:
+    """Remove #[verifier::spinoff_prover] / #[verifier::rlimit(N)] attributes, but
+    never text inside a string or char literal (located on the masked copy)."""
+    m = mask(s)
+    spans = sorted((x.start(), x.end()) for pat in (SPINOFF, RLIMIT) for x in re.finditer(pat, m))
+    out, last = [], 0
+    for a, b in spans:
+        if a < last:
+            continue
+        out.append(s[last:a])
+        last = b
+    out.append(s[last:])
+    return "".join(out)
+
+
 def check(ref_text: str, new_text: str, scan: bool = True) -> list[str]:
     """Problems that make `new` not a proof-only change of `ref` ([] = accepted).
     scan=False skips the trust-escape scan (for callers that run `escape_problems`
@@ -683,7 +726,7 @@ def check(ref_text: str, new_text: str, scan: bool = True) -> list[str]:
     errs = escape_problems(ref_text, new_text) if scan else []
     # spinoff_prover and rlimit only change how / how long the query is sent to Z3,
     # never what is proved, so adding or removing them is a proof-only change.
-    ref, new = (re.sub(RLIMIT, "", re.sub(SPINOFF, "", strip_comments(t))) for t in (ref_text, new_text))
+    ref, new = (_drop_query_attrs(strip_comments(t)) for t in (ref_text, new_text))
     try:
         ri, ni = items(ref), items(new)
     except ValueError as e:

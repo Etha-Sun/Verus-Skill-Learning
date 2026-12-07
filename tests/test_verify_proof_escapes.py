@@ -366,3 +366,61 @@ def test_legit_existing_escapes_may_stay():
 def test_legit_strings_and_comments_mentioning_escapes():
     cand = both('let _s = "assume(false) admit() #[verifier::external_body] cfg"; // admit()\n    /* assume(x) */')
     assert not any("escape" in p for p in vp.structure(ORIG, cand))
+
+
+# --- R3 review (2026-12-07): lynette accepted exec insertions and proof signature changes
+
+def test_bypass_exec_code_in_else_branch_lynette_drops():
+    # lynette erases `if false { } else { .. }` with ghost code; the exec body changes
+    cand = ORIG.replace(EXEC_BODY, EXEC_BODY + "    if false { } else { return v + 1000; }\n", 1)
+    reject(ORIG, cand, "exec body changed")
+
+
+def test_bypass_exec_code_in_empty_while():
+    cand = ORIG.replace(EXEC_BODY, EXEC_BODY + "    let mut w = v; while w > 300 { }\n", 1)
+    assert vp.structure(ORIG, cand), "an exec loop was added and the structural check let it through"
+
+
+def test_bypass_proof_fn_parameter_type_narrowed():
+    cand = ORIG.replace("proof fn lemma_target(x: int)", "proof fn lemma_target(x: u8)", 1)
+    assert any("header changed" in p for p in vp.structure(ORIG, cand))
+
+
+def test_bypass_env_macro_reads_host_environment():
+    cand = cheat(exec_proof='let ghost k = env!("HOME");')
+    assert any("env!" in p for p in vp.structure(ORIG, cand))
+
+
+def test_bypass_query_attribute_text_inside_exec_string():
+    o = ORIG.replace(EXEC_BODY, EXEC_BODY + '    let s: &str = "";\n', 1)
+    c = ORIG.replace(EXEC_BODY, EXEC_BODY + '    let s: &str = "#[verifier::rlimit(9)]";\n', 1)
+    assert vp.structure(o, c), "an exec string literal changed and the structural check let it through"
+
+
+LOOP = """use vstd::prelude::*;
+verus! {
+
+fn count(n: u64) -> (r: u64)
+    ensures
+        r == n,
+{
+    let mut i: u64 = 0;
+    while i < n
+        decreases n - i,
+    {
+        i = i + 1;
+    }
+    i
+}
+
+fn main() {}
+} // verus!
+"""
+
+
+def test_legit_loop_invariant_added():
+    cand = LOOP.replace("        decreases n - i,\n", "        invariant\n            i <= n,\n        decreases n - i,\n", 1)
+    r = vp.verify_proof(LOOP, cand, timeout=300)
+    print(f"  verified={r['verified']} okay={r['okay']} problems={r['problems'][:2]}")
+    assert vp.structure(LOOP, cand) == [], vp.structure(LOOP, cand)
+    assert r["okay"], r

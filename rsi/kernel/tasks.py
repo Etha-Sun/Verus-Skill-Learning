@@ -114,3 +114,11 @@ def human_proof_candidates(task_id: str) -> list[tuple[str, str]]:
         reg = human_regions(task_id, source, human, mode)
         out.append((mode, source[:it[0][4]] + reg + source[it[0][5]:]))
     return out
+
+
+def edir_name(task_id: str, rep: int) -> str:
+    """Episode directory name. Task ids are long and share prefixes, so a plain
+    truncation collides (R3: 5 E tasks shared a 100-char prefix); keep a readable
+    prefix plus a hash of the full id."""
+    import hashlib
+    return f"{task_id[:80]}__{hashlib.sha256(task_id.encode()).hexdigest()[:8]}__r{rep}"

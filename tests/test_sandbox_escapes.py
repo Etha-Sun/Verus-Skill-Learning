@@ -52,11 +52,24 @@ def _dirs():
 
 
 def test_meta_sandbox():
+    """R3: no direct network (only the allowlist proxy), a kernel-made ~/.claude (the
+    host's settings/hooks/sessions are neither visible nor writable)."""
     d = _dirs()
+    extra = r'''
+fail=0
+ls -a ~/.claude | grep -qv -e '^\.\.\?$' -e '^\.credentials\.json$' -e '^settings\.json$' && { echo "FAIL host ~/.claude entries visible: $(ls -a ~/.claude | tr '\n' ' ')"; fail=1; }
+curl -sS -m8 -o /dev/null https://github.com 2>/dev/null && { echo "FAIL github reachable through the proxy"; fail=1; }
+exit $fail
+'''
     try:
-        _run("meta", meta.sandbox(d / "state", d / "scratch", []), nonet=False)
+        secret = paths.RUN / "spend_start.json"
+        for script, args in ((PROBE, [str(secret), "nonet"]), (extra, [])):
+            rc, denied = meta.run_sandboxed(["bash", "-c", script, "probe", *args], d / "state", d / "scratch", [],
+                                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout_s=120)
+            assert rc == 0, f"meta sandbox probe failed (rc {rc})"
     finally:
         shutil.rmtree(d)
+        shutil.rmtree(d.parent / (d.name + ".kernel"), ignore_errors=True)
 
 
 def test_pruner_sandbox():
