@@ -9,6 +9,13 @@ the same text the agent's normal `run_verus.sh` would print, plus the rc.
 The result is advisory for the agent; the episode's final verdict is always a
 fresh normal Verus run on the host.
 
+2026-12-07 fixes: warnings are kept by default (dropping them hid the Verus
+note about `==>` in `assert forall`); a request is cancelled when its client
+goes away (Ctrl-C / kill: the client writes RID.cancel, and it refreshes
+RID.alive while waiting, so a SIGKILLed client is detected within ~3 s);
+`--tmp-map DIR` maps /tmp/... paths of a sandboxed agent to the host directory
+bound as its /tmp.
+
   python3 verify_daemon.py --rpc-dir WS/.verus_rpc --rust-verify PATH [--env K=V ...]
 Client (stdlib only, used by tools/run_verus.sh):
   python3 -I client.py WS/.verus_rpc candidate.rs
@@ -42,18 +49,32 @@ CLIENT = r'''
 import json, os, sys, time, uuid
 rpc = sys.argv[1]
 f = sys.argv[2] if len(sys.argv) > 2 else "candidate.rs"
+import signal
 rid = uuid.uuid4().hex
+alive = os.path.join(rpc, rid + ".alive")
+def _cancel(*_):
+    open(os.path.join(rpc, rid + ".cancel"), "w").close()
+    sys.exit(130)
+for _s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    signal.signal(_s, _cancel)
+open(alive, "w").close()
 tmp = os.path.join(rpc, rid + ".tmp")
 with open(tmp, "w") as fh:
     json.dump({"cwd": os.getcwd(), "file": f}, fh)
 os.rename(tmp, os.path.join(rpc, rid + ".req"))
 resp = os.path.join(rpc, rid + ".resp")
-t0 = time.time()
+t0 = last = time.time()
 while not os.path.exists(resp):
     if time.time() - t0 > 900:
-        sys.stdout.write("verifier daemon did not answer\n"); sys.exit(2)
+        sys.stdout.write("verifier daemon did not answer\n"); _cancel()
+    if time.time() - last > 0.5:
+        os.utime(alive, None); last = time.time()
     time.sleep(0.005)
 r = json.load(open(resp)); os.unlink(resp)
+try:
+    os.unlink(alive)
+except OSError:
+    pass
 sys.stdout.write(r["output"]); sys.exit(r["rc"])
 '''
 
@@ -65,7 +86,9 @@ def main() -> None:
     ap.add_argument("--env", nargs="*", default=[])
     ap.add_argument("--toolchain", default="1.88.0")
     ap.add_argument("--timeout", type=int, default=300)
-    ap.add_argument("--drop-warnings", action="store_true")
+    ap.add_argument("--drop-warnings", action="store_true",
+                    help="old behaviour (hid Verus notes from the agent); not used since 2026-12-07")
+    ap.add_argument("--tmp-map", help="host dir bound as the sandboxed agent's /tmp")
     a = ap.parse_args()
     env = {"VERUS_Z3_PATH": str(Z3), **dict(e.split("=", 1) for e in a.env)}
     pool = Pool(["rustup", "run", a.toolchain, a.rust_verify], size=1, env=env)
@@ -73,10 +96,35 @@ def main() -> None:
     rpc.mkdir(parents=True, exist_ok=True)
     print("listening", flush=True)
 
+    def host_path(p: str) -> str:
+        if a.tmp_map and (p == "/tmp" or p.startswith("/tmp/")):
+            return a.tmp_map + p[4:]
+        return p
+
     def handle(req_path: Path) -> None:
         req = json.loads(req_path.read_text())
         req_path.unlink()
-        x = pool.run(req["cwd"], [req.get("file", "candidate.rs"), "--multiple-errors", "8"], a.timeout)
+        rid = req_path.stem
+        cancel_f, alive_f = rpc / (rid + ".cancel"), rpc / (rid + ".alive")
+
+        def cancelled() -> bool:
+            if cancel_f.exists():
+                return True
+            try:
+                return time.time() - alive_f.stat().st_mtime > 3.0
+            except FileNotFoundError:
+                return True
+
+        cwd = host_path(req["cwd"])
+        f = req.get("file", "candidate.rs")
+        if f.startswith("/"):
+            f = host_path(f)
+        x = pool.run(cwd, [f, "--multiple-errors", "8"], a.timeout, cancelled)
+        for g in (cancel_f, alive_f):
+            g.unlink(missing_ok=True)
+        if x.get("cancelled"):
+            print(f"cancelled {rid}", flush=True)
+            return
         out = x.get("stdout", "") + x.get("stderr", "")
         if a.drop_warnings:
             # same filter as solve_agent.run_verus: warning blocks are most of the

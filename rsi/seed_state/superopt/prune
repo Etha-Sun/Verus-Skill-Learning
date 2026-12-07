@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""Proof-cost pruner (mutable object of the superoptimization loop).
+
+Contract with the kernel evaluator (do not change the interface):
+  prune ORIG.rs PROOF.rs TASK_ID OUT.rs
+    ORIG.rs   task file with the target proof removed (the spec reference)
+    PROOF.rs  a verifying proof of the task (human-written, or an agent's)
+    TASK_ID   task id; its last `__` component is the target function name
+    OUT.rs    write the best proof found; write early and overwrite as you improve
+  env PRUNE_WORKERS (max parallel Verus processes), PRUNE_DEADLINE (unix time;
+  the process is killed then and OUT.rs as it is counts), TMPDIR (scratch).
+The kernel accepts OUT.rs only if vanilla Verus verifies it and verify_proof
+says it is a proof-only change of ORIG.rs; otherwise the task counts as PROOF.rs
+(ratio 1.0). Cost = exact rlimit (SMT replay, seed 0), confirmed on seeds 1-2.
+
+Seed version (round 0): the e4 pipeline of the 2026-12-06 round, unchanged
+(hide/reveal premise selection + delta-debugging deletion + spinoff, greedy
+rounds to a fixed point, target function only).
+"""
+import json
+import os
+import shutil
+import sys
+import time
+from pathlib import Path
+
+LIB = Path(__file__).resolve().parent / "lib"
+sys.path.insert(0, str(LIB))
+import opt_pipeline  # noqa: E402
+from evaluator import MARKER  # noqa: E402
+from proof_guard import items  # noqa: E402
+
+
+def split(cand: str, orig: str, target: str):
+    ci = [it for it in items(cand) if it[0] == target]
+    oi = {it[3] for it in items(orig) if it[0] == target}
+    if not ci:
+        return None
+    pick = next((it for it in reversed(ci) if it[3] not in oi), ci[-1])
+    s, e = pick[4], pick[5]
+    return cand[:s] + MARKER + cand[e:], cand[s:e]
+
+
+def main() -> None:
+    orig_p, proof_p, task_id, out_p = sys.argv[1:5]
+    orig, proof = Path(orig_p).read_text(), Path(proof_p).read_text()
+    Path(out_p).write_text(proof)  # always have a valid answer
+    target = task_id.rsplit("__", 1)[-1]
+    sp = split(proof, orig, target)
+    if sp is None:
+        return
+    template, region = sp
+    work = Path(os.environ.get("TMPDIR", "/tmp")) / f"prune_{os.getpid()}"
+    td = work / "task"
+    td.mkdir(parents=True, exist_ok=True)
+    (td / "template.rs").write_text(template)
+    (td / "input.rs").write_text(orig)
+    (td / "task.json").write_text(json.dumps({"task_id": task_id, "source_path": str(td / "input.rs"),
+                                              "target_function": target}))
+    workers = int(os.environ.get("PRUNE_WORKERS", "8"))
+    s = opt_pipeline.run(td, region, work / "search", {"hide", "prune", "spinoff"}, workers, 30, 4, 300)
+    if "error" not in s and s.get("confirmed") and not s.get("guard_errors"):
+        shutil.copy(work / "search/final.rs", out_p)
+    print(json.dumps({k: s.get(k) for k in ("ratio", "confirmed", "n_eval", "search_wall_s")}))
+
+
+if __name__ == "__main__":
+    main()

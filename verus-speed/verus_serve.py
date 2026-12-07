@@ -62,7 +62,9 @@ class Worker:
             self.proc.wait()
         self.proc = None
 
-    def run(self, cwd: str, args: list[str], timeout: float) -> dict:
+    def run(self, cwd: str, args: list[str], timeout: float, cancel=None) -> dict:
+        """`cancel`: optional callable polled about once a second; when it returns
+        True the server process is killed (it is restarted on the next request)."""
         if self.proc is None or self.proc.poll() is not None:
             self.start()
         t0 = time.monotonic()
@@ -82,6 +84,9 @@ class Worker:
                 if left <= 0:
                     self.stop()
                     return self._result(None, fds, out_fd, t0, timed_out=True)
+                if cancel is not None and cancel():
+                    self.stop()
+                    return self._result(None, fds, out_fd, t0, cancelled=True)
                 for key, _ in sel.select(timeout=min(left, 1.0)):
                     chunk = os.read(key.fd, 1 << 16)
                     if not chunk:
@@ -156,7 +161,7 @@ class Pool:
                 h.update(p.read_bytes())
         return h.hexdigest()
 
-    def run(self, cwd: str, args: list[str], timeout: float = 900) -> dict:
+    def run(self, cwd: str, args: list[str], timeout: float = 900, cancel=None) -> dict:
         k = self.key(cwd, args) if self.cache_on else None
         if k:
             with self.lock:
@@ -164,7 +169,7 @@ class Pool:
                     return {**self.cache[k], "cached_response": True, "wall_s": 0.0}
         w = self.free.get()
         try:
-            r = w.run(cwd, args, timeout)
+            r = w.run(cwd, args, timeout, cancel)
             if w.served >= self.max_requests:
                 w.stop()  # bound memory growth of a long-lived process
         finally:

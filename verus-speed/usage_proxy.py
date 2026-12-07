@@ -6,7 +6,7 @@ episode hits its budget, so timed-out episodes had no token counts. Point the
 provider base_url at http://127.0.0.1:PORT/e/<TAG>/v1: the request is forwarded
 unchanged to UPSTREAM/v1/..., the response is streamed back unchanged, and the
 `usage` object of every completed response (SSE `response.completed` / `incomplete` /
-`failed`, or a JSON body) is appended to LOG as {"tag", "t", "usage"}. Nothing else (no headers, no
+`failed`, or a JSON body) is appended to LOG as {"tag", "t", "t0", "usage"} (t0 = request start). Nothing else (no headers, no
 prompt, no key) is logged.
 
   python3 verus-speed/usage_proxy.py --port 18555 --log RUN/usage.jsonl [--upstream https://api.deepseek.com]
@@ -28,20 +28,20 @@ HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", 
 def make_handler(upstream: str, log_path: str, lock: threading.Lock):
     up = urllib.parse.urlparse(upstream)
 
-    def record(tag: str, usage: dict) -> None:
+    def record(tag: str, usage: dict, t0: float | None = None) -> None:
         with lock, open(log_path, "a") as fh:
-            fh.write(json.dumps({"tag": tag, "t": time.time(), "usage": usage}) + "\n")
+            fh.write(json.dumps({"tag": tag, "t": time.time(), "t0": t0, "usage": usage}) + "\n")
 
-    def scan(tag: str, obj) -> None:
+    def scan(tag: str, obj, t0: float | None = None) -> None:
         if not isinstance(obj, dict):
             return
         if obj.get("type") in ("response.completed", "response.incomplete", "response.failed") \
                 and isinstance(obj.get("response"), dict):
             u = obj["response"].get("usage")
             if u:
-                record(tag, u)
+                record(tag, u, t0)
         elif "usage" in obj and isinstance(obj["usage"], dict) and obj.get("object") in ("response", "chat.completion"):
-            record(tag, obj["usage"])
+            record(tag, obj["usage"], t0)
 
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.0"
@@ -55,6 +55,7 @@ def make_handler(upstream: str, log_path: str, lock: threading.Lock):
                 self.send_error(404)
                 return
             tag, rest = parts[2], "/" + parts[3]
+            t_req = time.time()
             n = int(self.headers.get("content-length") or 0)
             body = self.rfile.read(n) if n else None
             hdrs = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
@@ -83,19 +84,19 @@ def make_handler(upstream: str, log_path: str, lock: threading.Lock):
                             line, buf = buf.split(b"\n", 1)
                             if line.startswith(b"data:"):
                                 try:
-                                    scan(tag, json.loads(line[5:].strip() or b"null"))
+                                    scan(tag, json.loads(line[5:].strip() or b"null"), t_req)
                                 except ValueError:
                                     pass
                     else:
                         whole.append(chunk)
                 if sse and buf.startswith(b"data:"):
                     try:
-                        scan(tag, json.loads(buf[5:].strip() or b"null"))
+                        scan(tag, json.loads(buf[5:].strip() or b"null"), t_req)
                     except ValueError:
                         pass
                 if not sse and whole:
                     try:
-                        scan(tag, json.loads(b"".join(whole)))
+                        scan(tag, json.loads(b"".join(whole)), t_req)
                     except ValueError:
                         pass
             except Exception as e:  # upstream failure: report as 502 if headers not sent yet

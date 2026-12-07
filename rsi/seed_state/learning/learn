@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Learning procedure (mutable). Contract: learn MAT_DIR OUT_DIR -> OUT_DIR/SKILL.md [+ OUT_DIR/files/**]
+# Seed version: learns nothing (empty skill). The meta-agent is expected to replace this.
+set -e
+mkdir -p "$2"
+: > "$2/SKILL.md"
