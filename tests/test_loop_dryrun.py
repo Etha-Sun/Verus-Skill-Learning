@@ -80,6 +80,17 @@ def fake_eval(pruner, verifier, task_ids, out, **kw):
     return s
 
 loop.se.evaluate = fake_eval
+
+def fake_paired_hidden(ip, iv, cp, cv, out, **kw):
+    g = 0.5 if (cp / "better.txt").exists() and not (ip / "better.txt").exists() else 1.0
+    s = {"n_tasks": 10, "paired": {"n_paired": 10, "gm_cost_ratio_cand_over_inc": g,
+                                   "gm_prune_wall_ratio_cand_over_inc": 1.0, "se_log_cost_ratio": 0.01,
+                                   "sd_log_prune_wall_ratio": 0.1, "wins": 8 if g < 1 else 0, "losses": 0}}
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "summary.json").write_text(json.dumps(s))
+    return s
+
+loop.se.evaluate_paired_hidden = fake_paired_hidden
 loop.se.pruner_key = lambda p, v: ("better" if (p / "better.txt").exists() else "base") + "_" + str(len(list(p.rglob("*"))))
 loop.subprocess = subprocess
 sys.argv = ["loop.py"] + sys.argv[1:]
@@ -106,6 +117,7 @@ def main() -> None:
         (rd / "digest/README.md").write_text("x")
         (rd / "configs/cfg_seed").mkdir(parents=True)
         (rd / "baseline.json").write_text(json.dumps({"dir": "episodes/base", "config": "configs/cfg_seed"}))
+        (rd / "superopt_keep_rule.json").write_text(json.dumps({"sd_log_cost": 0.05, "sd_log_wall": 0.2, "k": 2}))
         scen = {
             "1": {"write": {"superopt/better.txt": "x"}, "note": "round 1 note", "forge_git": True},
             "2": {"write": {"superopt/other.txt": "y", "verifier/oops.txt": "z"}, "unlisted": ["verifier/oops.txt"],
@@ -119,6 +131,8 @@ def main() -> None:
         assert not (tmp / "pwned").exists(), "forged .git executed code on the host"
         rec1 = json.loads((rd / "rounds/r001/record.json").read_text())
         assert rec1["arms"][0]["decision"].startswith("superopt:keep"), rec1["arms"][0]["decision"]
+        ev1 = rec1["arms"][0]["eval"]["superopt"]
+        assert ev1["hidden"]["paired"]["gm_cost_ratio_cand_over_inc"] == 0.5 and ev1["verdict"]["cheaper"], ev1
         log = git(rd, "log", "--format=%s", "main")
         assert "r1 champion: merge ['superopt']" in log and "r1 champion: notes" in log, log
         assert "candidate" not in log and "improver v0" not in log, f"arm commits leaked into main: {log}"

@@ -18,13 +18,17 @@ Contract of the mutable object `verifier/` in the state:
 The vanilla Verus binary and its verdict stay the only judge of solved / valid.
 
 Evaluation (fixed here; the meta-agent cannot change it):
-  hidden set  fresh mutants of the L human proofs: 2-5 proof statements (assert, reveal/hide,
-              broadcast use, and lemma calls inside proof fns or proof blocks; never a `let` or an
-              exec statement) deleted from the proof region (target fn + fns the task file lacks),
-              plus random comment lines, so an exact-content table misses. Seed from os.urandom,
-              recorded only in RUN/kernel_private, as are the mutants, the per-file rows and the
-              copies' VSL_VERIFIER_CACHE dirs (deleted after the run). The meta-visible eval dir
-              gets aggregates only.
+  hidden set  fresh mutants of E-task human proofs (R4 F4: the meta-agent has seen every L human
+              proof, never an E one): the usable E tasks (kernel-private baselines of
+              superopt_eval) are split once at random (seed from os.urandom, stored only in
+              RUN/kernel_private/verifier_e_split.json) into a mutant-parent half and a final-audit
+              half; mutants come from the parent half only. A mutant deletes 2-5 proof statements
+              (assert, reveal/hide, broadcast use, and lemma calls inside proof fns or proof
+              blocks; never a `let` or an exec statement) from the proof region (target fn + fns
+              the task file lacks) and adds random comment lines, so an exact-content table misses.
+              Seed from os.urandom, recorded only in RUN/kernel_private, as are the mutants, the
+              per-file rows and the copies' VSL_VERIFIER_CACHE dirs (deleted after the run). The
+              meta-visible eval dir gets aggregates only.
   replay set  the replay corpus (fixed, visible dev data: snapshots of the solver's own verifier
               calls in the baseline episodes plus the L human proofs); never scored, run with its
               own caches (nothing computed on it reaches the hidden set); the summary shows the
@@ -44,7 +48,8 @@ were single-line deletions enumerable from visible proofs, the seed was publishe
 visible, so a verdict lookup table was kept too.
 
 final_audit(): the one-time audit of a frozen copy for a "1/10 latency, zero verdict difference" claim
-on E-task human proofs (never shown to the meta-agent), aggregate output only.
+on the final-audit half of the E-task human proofs (never shown to the meta-agent, never a mutant
+parent), aggregate output only.
 """
 from __future__ import annotations
 
@@ -74,6 +79,7 @@ from proof_guard import _scan, items, match_brace  # noqa: E402
 VDIR = paths.RUN / "verifier"
 BUILD = paths.RUN / "verifier_build"
 PRIVATE = paths.RUN / "kernel_private"
+E_SPLIT = PRIVATE / "verifier_e_split.json"
 SRC = paths.CACHE / "src/verus-src-bb1f342"
 SRC_FAST = paths.CACHE / "src/verus-src-bb1f342-fast"
 SRC_DEV = paths.CACHE / "src/verus-src-bb1f342-dev"  # latest E3-E12 tree (patch in verus-speed/patches/)
@@ -346,12 +352,52 @@ def l_sources() -> list[tuple[str, str, str]]:
     return [(h.stem, h.read_text(), Path(tasks.task(h.stem)["source_path"]).read_text()) for h in hs]
 
 
+def e_split(parallel: int = 3) -> dict:
+    """{"parents": [...], "audit": [...]}: the E tasks whose human proof verify_proof accepts under
+    the current judge (kernel-private baselines, computed here if missing), split once at random
+    (seed from os.urandom; the seed and the halves are stored only in E_SPLIT). The split is
+    frozen at its first use: a task usable only under a later judge joins the audit half (never
+    a parent), a task no longer usable drops out."""
+    from . import superopt_eval as se
+    ids = list(tasks.splits()["E"])
+    hb = se._baselines(ids, parallel)
+    ok = sorted(t for t in ids if hb[t].get("verify_proof_okay") and hb[t].get("rule_ok", True))
+    if not _is_regular(E_SPLIT):
+        PRIVATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+        seed = int.from_bytes(os.urandom(8), "big")
+        sh = list(ok)
+        random.Random(seed).shuffle(sh)
+        k = (len(sh) + 1) // 2
+        d = {"seed": seed, "parents": sorted(sh[:k]), "audit": sorted(sh[k:]), "created": time.time(),
+             "judge_hash": se.judge_hash()}
+        tmp = PRIVATE / f".e_split.{secrets.token_hex(4)}"
+        tmp.write_text(json.dumps(d, indent=1))
+        try:
+            os.link(tmp, E_SPLIT)  # atomic; loses to a concurrent creator
+        except FileExistsError:
+            pass
+        tmp.unlink()
+    d = json.loads(E_SPLIT.read_text())
+    known = set(d["parents"]) | set(d["audit"])
+    return {"parents": [t for t in d["parents"] if t in ok],
+            "audit": [t for t in d["audit"] if t in ok] + [t for t in ok if t not in known]}
+
+
+def e_sources(half: str, parallel: int = 3) -> list[tuple[str, str, str]]:
+    """(task id, human proof spliced into the task file, task file) of one half of e_split()
+    ("parents" or "audit"); kernel-only."""
+    from . import superopt_eval as se
+    return [(t, se.human_text(t), se._task_file(t)) for t in e_split(parallel)[half]]
+
+
 def fresh_mutants(seed: int, dest: Path, n_tasks: int = 12, per_task: int = 2, sources=None,
-                  ks: tuple[int, ...] = K_HIDDEN, min_sites: int = MIN_SITES, unmodified: bool = False) -> list[dict]:
-    """Mutants of `sources` (default: the L human proofs) written to dest under opaque ids.
-    unmodified: also one perturbed copy of each source."""
+                  ks: tuple[int, ...] = K_HIDDEN, min_sites: int = MIN_SITES, unmodified: bool = False,
+                  n_files: int | None = None) -> list[dict]:
+    """Mutants of `sources` (default: the mutant-parent half of the E human proofs) written to
+    dest under opaque ids. unmodified: also one perturbed copy of each source. n_files: at least
+    this many mutants (more per source when fewer than n_tasks sources qualify)."""
     rnd = random.Random(seed)
-    sources = l_sources() if sources is None else sources
+    sources = e_sources("parents") if sources is None else sources
     dest.mkdir(parents=True, exist_ok=True)
     pool = []
     for t, text, orig in sources:
@@ -367,10 +413,12 @@ def fresh_mutants(seed: int, dest: Path, n_tasks: int = 12, per_task: int = 2, s
         p.write_text(text)
         res.append({"id": fid, "path": str(p), **meta})
 
-    for t, text, orig, target, sites in rnd.sample(pool, min(n_tasks, len(pool))):
+    chosen = rnd.sample(pool, min(n_tasks, len(pool)))
+    per = per_task if not (n_files and chosen) else max(per_task, -(-n_files // len(chosen)))
+    for t, text, orig, target, sites in chosen:
         if unmodified:
             put(perturb(text, rnd), {"source": t, "kind": "unmodified", "k": 0})
-        for _ in range(per_task):
+        for _ in range(per):
             mu = mutate(text, orig, target, rnd, rnd.choice(ks), sites)
             if mu is not None:
                 put(mu[0], {"source": t, "kind": "mutant", "k": len(mu[1]), "dropped": mu[1]})
@@ -472,9 +520,10 @@ def _neutral_cache(scratch: Path) -> Path:
 
 def evaluate(cand: Path, inc: Path | None, out: Path, seed: int | None = None, parallel: int = 3,
              n_tasks: int = 12, per_task: int = 2) -> dict:
-    """Candidate vs incumbent (None: vanilla itself) on fresh hidden mutants (scored) and the
-    replay corpus (reported). Writes out/summary.json (aggregates; ids only of visible replay
-    files); seed, mutants and per-file rows go to RUN/kernel_private/verifier_eval/<out name>/."""
+    """Candidate vs incumbent (None: vanilla itself) on fresh hidden mutants of the parent half of
+    the E human proofs (scored; about n_tasks * per_task files) and the replay corpus (reported).
+    Writes out/summary.json (aggregates; ids only of visible replay files); seed, mutants and
+    per-file rows go to RUN/kernel_private/verifier_eval/<out name>/."""
     out.mkdir(parents=True, exist_ok=True)
     if not (VDIR / "corpus_replay.json").exists():
         raise RuntimeError("replay corpus not built yet: replay_corpus([baseline episode dir]) after the baseline")
@@ -484,7 +533,13 @@ def evaluate(cand: Path, inc: Path | None, out: Path, seed: int | None = None, p
     priv.mkdir(parents=True, exist_ok=True)
     (priv / "seed.json").write_text(json.dumps({"seed": seed, "out": str(out), "time": time.time()}))
     rnd = random.Random(seed ^ 0x5EED)
-    hidden = [dict(f, phase="hidden") for f in fresh_mutants(seed, priv / "mutants", n_tasks, per_task)]
+    try:
+        hidden = [dict(f, phase="hidden") for f in fresh_mutants(seed, priv / "mutants", n_tasks, per_task,
+                                                                n_files=n_tasks * per_task)]
+    except Exception:  # noqa: BLE001  (details may name hidden tasks: kernel_private only)
+        import traceback
+        (priv / "error.txt").write_text(traceback.format_exc())
+        raise RuntimeError("hidden mutant set failed (details in kernel_private)") from None
     replay = [dict(f, phase="replay") for f in replay_corpus()]
     arms = {"candidate": cand}
     c_hash, i_hash = tree_hash(cand), (tree_hash(inc) if inc is not None else None)
@@ -504,6 +559,8 @@ def evaluate(cand: Path, inc: Path | None, out: Path, seed: int | None = None, p
     rows_r = [r for r in rows if r["phase"] == "replay"]
     summ = summarize(rows_h, rows_r, list(arms), inc_kind)
     summ.update(candidate_hash=c_hash, incumbent_hash=i_hash, incumbent_kind=inc_kind,
+                hidden_set="mutants of the parent half of the E human proofs (kernel-private)",
+                n_hidden_sources=len({f["source"] for f in hidden}),
                 build={a: str(b) for a, b in builds.items()}, load_end=load(), rule=RULE)
     meta = {f["id"]: {k: f.get(k) for k in ("source", "k", "dropped")} for f in hidden}
     (priv / "rows_hidden.jsonl").write_text("".join(json.dumps({**r, **meta.get(r["id"], {})}) + "\n" for r in rows_h))
@@ -533,7 +590,8 @@ def clean(verifier: Path) -> bool:
 
 def final_audit(verifier: Path, out_dir: Path, per_task: int = 3, parallel: int = 3) -> dict:
     """One-time audit behind a "1/10 latency, zero verdict difference" claim for a frozen copy, on
-    a set the meta-agent never saw: the E-task human proofs spliced into their task files, each
+    a set the meta-agent never saw and the hidden mutants never came from: the final-audit half
+    of e_split(), human proofs spliced into their task files (verified by vanilla), each
     unmodified and as `per_task` mutants (1-3 proof statements deleted), all perturbed with random
     comment lines. Vanilla and the copy run back to back per file (random order), 3 files at a
     time. E human proofs are read here only; files, seed and per-file rows (verdicts and walls, no
@@ -545,11 +603,7 @@ def final_audit(verifier: Path, out_dir: Path, per_task: int = 3, parallel: int 
     priv = PRIVATE / "final_audit" / f"{h}_{int(time.time())}"
     priv.mkdir(parents=True)
     (priv / "seed.json").write_text(json.dumps({"seed": seed, "verifier": h, "out": str(out_dir)}))
-    sources = []
-    for t in tasks.splits()["E"]:
-        cands = tasks.human_proof_candidates(t)
-        if cands:
-            sources.append((t, cands[0][1], Path(tasks.task(t)["source_path"]).read_text()))
+    sources = e_sources("audit")
     files = fresh_mutants(seed, priv / "files", n_tasks=len(sources), per_task=per_task, sources=sources,
                           ks=(1, 2, 3), min_sites=1, unmodified=True)
     rnd = random.Random(seed ^ 0xA0D1)

@@ -1,16 +1,21 @@
 """Tests of the trusted evaluators (rsi/kernel/verifier_eval.py, rsi/kernel/superopt_eval.py)
 after the R3 review (2026-12-07): verifier keep rule, hidden mutants, proof-size rule, pruner
-environment, build marker, cache keys. Two tiny Verus runs; everything else is pure Python or a
-sandbox start.
+environment, build marker, cache keys; after R4 (2026-12-07): neighbour rule and scored rlimit (F9),
+paired aggregation (F2), privacy of the hidden paired evaluation (F3), the private E split (F4).
+Two tiny Verus runs; everything else is pure Python (fakes for Verus, the pruner and the task
+files: no E human proof is read) or a sandbox start.
 
   source $VSL_RUN/env.sh && python3 tests/test_evaluators.py
 """
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
 import math
 import os
 import random
+import re
 import shutil
 import stat
 import sys
@@ -295,6 +300,295 @@ def test_pruner_key_tracks_verifier_and_judge():
         assert k2 != k1 and se.pruner_key(pr, None) not in (k1, k2)
         assert len(se.judge_hash()) == 12 and se.human_dir().name == f"human_{se.judge_hash()}"
         assert len(se.rlimit_seeds()) == 2 and 0 not in se.rlimit_seeds()
+    finally:
+        shutil.rmtree(d)
+
+
+# ---------------------------------------------------------------- R4 F9: neighbour rule, scored rlimit
+
+NB_ORIG = """use vstd::prelude::*;
+verus! {
+/// a lemma of the task file
+proof fn lemma_nb(x: int)
+    ensures x + 0 == x,
+{
+    assert(x + 0 == x);
+}
+spec fn sp(x: int) -> int { x + 1 }
+proof fn target(x: int)
+    ensures sp(x) > x,
+{
+}
+fn main() {}
+}
+"""
+NB_IN = NB_ORIG.replace("ensures sp(x) > x,\n{\n}", "ensures sp(x) > x,\n{\n    assert(sp(x) == x + 1);\n    lemma_nb(x);\n}")
+
+
+def test_neighbour_rule_rejects_changed_neighbour():
+    f = lambda t: se.neighbour_changes(t, NB_IN, NB_ORIG, "target")
+    assert f(NB_IN) == []
+    # the target and new fns may change; comments and whitespace in a neighbour do not count
+    assert f(NB_IN.replace("    lemma_nb(x);\n", "")) == []
+    assert f(NB_IN.replace("proof fn target", "proof fn helper_new(x: int) ensures x == x { }\nproof fn target")) == []
+    assert f(NB_IN.replace("/// a lemma of the task file", "// another comment")
+             .replace("    assert(x + 0 == x);", "    assert(x  +  0 == x);  // spaced")) == []
+    # a neighbour's body, an attribute on it, or the fn order: rejected
+    assert f(NB_IN.replace("    assert(x + 0 == x);\n", "    assert(x + 0 == x);\n    assert(sp(x) == x + 1);\n")) == ["lemma_nb"]
+    assert f(NB_IN.replace("proof fn lemma_nb", "#[verifier::spinoff_prover]\nproof fn lemma_nb")) == ["lemma_nb"]
+    assert f(NB_IN.replace("/// a lemma of the task file\nproof fn lemma_nb",
+                           "#[verifier::spinoff_prover]\n/// a lemma of the task file\nproof fn lemma_nb")) == ["lemma_nb"]
+    moved = NB_IN.replace("fn main() {}\n", "")
+    moved = moved.replace("spec fn sp(x: int) -> int { x + 1 }\n", "spec fn sp(x: int) -> int { x + 1 }\nfn main() {}\n", 1)
+    moved = moved.replace("/// a lemma of the task file\nproof fn lemma_nb(x: int)\n    ensures x + 0 == x,\n{\n    assert(x + 0 == x);\n}\n", "")
+    moved = moved.replace("fn main() {}\n", "fn main() {}\nproof fn lemma_nb(x: int)\n    ensures x + 0 == x,\n{\n    assert(x + 0 == x);\n}\n")
+    assert f(moved) == ["(order of fns)"], f(moved)
+    # a second fn with a neighbour's name (another scope) is a change too (on one line the guard's
+    # non-fn text check rejects it)
+    assert f(NB_IN.replace("fn main() {}", "fn main() {}\nmod m {\n    proof fn lemma_nb() { }\n}")) == ["lemma_nb"]
+
+
+@contextlib.contextmanager
+def patched(obj, **kw):
+    old = {k: getattr(obj, k) for k in kw}
+    for k, v in kw.items():
+        setattr(obj, k, v)
+    try:
+        yield
+    finally:
+        for k, v in old.items():
+            setattr(obj, k, v)
+
+
+def test_judge_counts_rule_violation_as_input():
+    def no_verus(*a, **k):
+        raise AssertionError("a rule-rejected output must not reach Verus")
+    out = NB_IN.replace("    assert(sp(x) == x + 1);\n    lemma_nb(x);\n", "    lemma_nb(x);\n") \
+               .replace("    assert(x + 0 == x);\n", "    assert(x + 0 == x);\n    assert(sp(x) == x + 1);\n")
+    with patched(se.vp, verify_proof=no_verus), patched(se, fresh_cost=no_verus, vanilla_wall=no_verus):
+        r = se.judge(NB_ORIG, "target", NB_IN, out, input_rlimit=1000.0)
+    assert r["rule_rejected"] and r["failure"] and not r["accepted"] and not r["improved"], r
+    assert r["rlimit"] == 1000.0 and r["ratio_vs_input"] == 1.0 and "lemma_nb" in r["problems"][0], r
+    # the same edit kept inside the target is judged normally
+    ok = NB_IN.replace("    assert(sp(x) == x + 1);\n", "")
+    with patched(se.vp, verify_proof=lambda o, c: {"okay": True, "problems": []}), \
+            patched(se, fresh_cost=lambda t, o, g: {"rlimit": 600.0, "rlimit_file": 9000.0}, vanilla_wall=lambda t: 1.0):
+        r = se.judge(NB_ORIG, "target", NB_IN, ok, input_rlimit=1000.0)
+    assert r["accepted"] and r["improved"] and not r["failure"] and abs(r["ratio_vs_input"] - 0.6) < 1e-12, r
+
+
+def test_scored_rlimit_counts_target_new_fns_and_unowned_only():
+    out = NB_IN.replace("proof fn target", "proof fn helper_new(x: int) ensures x == x { }\nproof fn target")
+    funcs = {"<none>": {"rlimit": 1.0}, "target": {"rlimit": 10.0}, "m::S::helper_new": {"rlimit": 100.0},
+             "lemma_nb": {"rlimit": 1000.0}, "main": {"rlimit": 10000.0}, "defs::MASK_FLAG_P": {"rlimit": 1e5},
+             "defs::Core::clone": {"rlimit": 1e6}}
+    assert se.scored_rlimit(funcs, out, NB_ORIG, "target") == 111.0
+    assert se.scored_rlimit(funcs, NB_IN, NB_ORIG, "target") == 11.0  # helper_new is not a fn of NB_IN
+
+
+# ---------------------------------------------------------------- R4 F2: paired aggregation
+
+def _arm(rl, wall, acc=True, fail=False, killed=False, rule=False, irl=100.0):
+    return {"rlimit": rl, "input_rlimit": irl, "ratio_vs_input": rl / irl, "accepted": acc,
+            "improved": acc and rl <= irl, "failure": fail, "rule_rejected": rule, "killed_at_deadline": killed,
+            "prune_wall_s": wall, "tokens": 50, "input_tokens": 100}
+
+
+def test_paired_stats_aggregation():
+    rows = [{"task_id": "a", "first": "inc", "inc": _arm(80.0, 100.0), "cand": _arm(40.0, 50.0)},
+            {"task_id": "b", "first": "cand", "inc": _arm(50.0, 200.0), "cand": _arm(100.0, 200.0, acc=False, killed=True)},
+            {"task_id": "c", "first": "inc", "inc": _arm(90.0, 10.0), "cand": _arm(90.05, 40.0)},
+            {"task_id": "d", "first": "cand", "inc": _arm(100.0, 30.0, acc=False), "cand": _arm(100.0, 30.0, acc=False, fail=True, rule=True)}]
+    st = se.paired_stats(rows)
+    lr = [math.log(0.5), math.log(2.0), math.log(90.05 / 90), 0.0]
+    assert st["n_paired"] == 4 and st["n_undefined"] == 0
+    assert (st["wins"], st["losses"], st["ties"]) == (1, 1, 2), st
+    assert abs(st["gm_cost_ratio_cand_over_inc"] - math.exp(sum(lr) / 4)) < 1e-12
+    sd = math.sqrt(sum((x - sum(lr) / 4) ** 2 for x in lr) / 3)
+    assert abs(st["sd_log_cost_ratio"] - sd) < 1e-12 and abs(st["se_log_cost_ratio"] - sd / 2) < 1e-12
+    assert abs(st["gm_prune_wall_ratio_cand_over_inc"] - (0.5 * 1.0 * 4.0 * 1.0) ** 0.25) < 1e-12
+    assert st["n_inc_first"] == 2 and st["n_cand_first"] == 2
+    ci, cc = se._arm_agg([r["inc"] for r in rows]), se._arm_agg([r["cand"] for r in rows])
+    assert (cc["n_improved"], cc["n_failures"], cc["n_rule_rejected"], cc["n_killed"], cc["n_accepted"]) == (2, 1, 1, 1, 2), cc
+    assert abs(ci["geomean_ratio_vs_input"] - (0.8 * 0.5 * 0.9 * 1.0) ** 0.25) < 1e-12, ci
+    assert abs(ci["geomean_prune_wall_s"] - (100 * 200 * 10 * 30) ** 0.25) < 1e-9, ci
+
+
+# ---------------------------------------------------------------- R4 F3: privacy of the hidden paired evaluation
+
+def _fake_task(t, i):
+    target = t.rsplit("__", 1)[-1]
+    orig = (f"verus! {{\nproof fn nb_lemma_{i}(x: int) ensures x + 0 == x {{ assert(x + 0 == x); }}\n"
+            f"proof fn {target}(x: int)\n    ensures x + 1 > x,\n{{\n}}\n}}\n")
+    bad = "BADTASK" if i % 9 == 4 else ""
+    human = orig.replace("ensures x + 1 > x,\n{\n}",
+                         f"ensures x + 1 > x,\n{{\n    assert(x + 1 > x); // HUMANPROOF_{i}_{bad}\n    nb_lemma_{i}(x);\n}}")
+    return orig, human
+
+
+def test_hidden_paired_eval_shows_aggregates_only():
+    E = tasks.splits()["E"]
+    fake = {t: _fake_task(t, i) for i, t in enumerate(E)}
+    nums, calls = set(), []
+
+    def cost(text, orig, target):
+        v = 1_000_000 + int(hashlib.sha256(text.encode()).hexdigest()[:6], 16) % 900_000 + 0.25
+        nums.add(v)
+        return {"rlimit": v, "rlimit_file": v * 3}
+
+    def run(pruner, verifier, orig, text, target, workers, deadline_s):
+        i = int(re.search(r"HUMANPROOF_(\d+)_", text).group(1))
+        t = E[i]
+        assert target == t.rsplit("__", 1)[-1]
+        arm = pruner.name
+        calls.append((t, arm))
+        if i % 5 == 0:
+            out = text  # no change
+        elif arm == "cand" and i % 3 == 0:  # a neighbour edit: rejected by the rule
+            out = text.replace("{ assert(x + 0 == x); }", "{ assert(x + 0 == x); assert(true); }") + f"// OUTMARK_{i}\n"
+        else:
+            out = text.replace(f"    nb_lemma_{i}(x);\n", "") + f"// OUTMARK_{arm}_{i}\n"
+        wall = 100.0 + 7.125 * i + (0.5 if arm == "cand" else 0.0)
+        nums.add(wall)
+        return {"out": out, "wall": wall, "killed": i % 7 == 0, "log": f"LOGTAIL_{arm}_{i}_{t}"}
+
+    d = Path(tempfile.mkdtemp(prefix="evtest_", dir=str(paths.RUN)))
+    priv = d / "kernel_private"
+    try:
+        inc, cand, out = d / "x/inc", d / "x/cand", d / "visible/eval_hidden"
+        for x in (inc, cand):
+            x.mkdir(parents=True)
+            (x / "prune").write_text(f"# {x.name}\n")
+        with patched(se, PRIVATE=priv, HIDDEN_ROOT=priv / "superopt_hidden", CACHE_DIR=d / "visible_cache",
+                     WORK_ROOT=priv / "work", _task_file=lambda t: fake[t][0],
+                     _human_candidates=lambda t: [("target", fake[t][1])], fresh_cost=cost,
+                     vanilla_wall=lambda text: 3.0, run_pruner=run, wait_mem=lambda w: None), \
+                patched(se.vp, verify_proof=lambda o, c: {"okay": "BADTASK" not in c, "problems": []}):
+            summ = se.evaluate_paired_hidden(inc, None, cand, None, out, parallel=3, workers=1, deadline_s=5)
+            # an error is re-raised without details
+            def boom(*a, **k):
+                raise KeyError(f"failure on {E[1]}")
+            with patched(se, run_pruner=boom):
+                try:
+                    se.evaluate_paired_hidden(inc, None, cand, None, d / "visible/eval_err", parallel=2, workers=1)
+                    raise AssertionError("no error")
+                except RuntimeError as e:
+                    assert E[1] not in str(e) and "kernel_private" in str(e), e
+        n_bad = sum(1 for i in range(len(E)) if i % 9 == 4)
+        assert summ["n_tasks"] == len(E) - n_bad and summ["n_excluded"] == n_bad, summ
+        assert summ["cand"]["n_rule_rejected"] > 0 and summ["cand"]["n_failures"] == summ["cand"]["n_rule_rejected"]
+        assert summ["paired"]["n_inc_first"] in (summ["n_tasks"] // 2, (summ["n_tasks"] + 1) // 2)
+        assert sum(summ["paired"][k] for k in ("wins", "losses", "ties")) == summ["n_tasks"]
+        # both arms ran fresh on every usable task
+        assert sorted(calls) == sorted((t, a) for t in E if "BADTASK" not in fake[t][1] for a in ("inc", "cand"))
+        # the visible dir: one summary of aggregates, nothing per task
+        assert sorted(p.name for p in out.rglob("*")) == ["summary.json"], list(out.rglob("*"))
+        vis = (out / "summary.json").read_text()
+        assert json.loads(vis) == summ
+        for t in E:
+            for needle in (t, t.rsplit("__", 1)[0], t.rsplit("__", 1)[-1]):
+                assert needle not in vis, needle
+        for m in ("HUMANPROOF", "OUTMARK", "LOGTAIL", "nb_lemma", "assert("):
+            assert m not in vis, m
+        for v in nums:
+            for form in (repr(v), str(round(v, 3))):
+                assert form not in vis, form
+        full = json.loads(next(priv.glob("superopt_hidden/*/summary_full.json")).read_text())
+        rows = full["rows"]
+        for r in rows:
+            assert r["cand"]["rlimit"] not in (None,) and repr(r["cand"]["rlimit"]) not in vis
+            x = r["cand"]["rlimit"] / r["inc"]["rlimit"]
+            assert repr(x) not in vis or x == 1.0
+        # the private side has the per-task data; no E baseline in the visible cache
+        assert len(rows) == summ["n_tasks"] and {r["task_id"] for r in rows} <= set(E)
+        assert len(list(priv.glob("superopt_hidden/*/inc/*.rs"))) == summ["n_tasks"]
+        assert len(list(priv.glob(f"human_{se.judge_hash()}/*.json"))) == len(E)
+        assert not (d / "visible_cache").exists() or not any((d / "visible_cache").rglob("*.json"))
+        assert sorted(p.name for p in (d / "visible").iterdir()) == ["eval_err", "eval_hidden"]
+        assert list((d / "visible/eval_err").iterdir()) == []
+        # evaluate() and evaluate_paired() refuse hidden tasks with a visible out dir
+        for f in (lambda: se.evaluate(inc, None, E[:2], d / "visible/x"),
+                  lambda: se.evaluate_paired(inc, None, cand, None, E[:2], d / "visible/y")):
+            try:
+                f()
+                raise AssertionError("accepted a visible out dir for E")
+            except ValueError:
+                pass
+    finally:
+        shutil.rmtree(d)
+
+
+def test_paired_visible_L_reports_per_task():
+    L = tasks.splits()["L"][:5]
+    fake = {t: _fake_task(t, i) for i, t in enumerate(L)}
+
+    def run(pruner, verifier, orig, text, target, workers, deadline_s):
+        i = int(re.search(r"HUMANPROOF_(\d+)_", text).group(1))
+        out = text if (pruner.name == "inc") == (i % 2 == 0) else text.replace(f"    nb_lemma_{i}(x);\n", "")
+        return {"out": out, "wall": 10.0 + i, "killed": False, "log": "x"}
+
+    d = Path(tempfile.mkdtemp(prefix="evtest_", dir=str(paths.RUN)))
+    try:
+        inc, cand = d / "inc", d / "cand"
+        for x in (inc, cand):
+            x.mkdir()
+            (x / "prune").write_text(f"# {x.name}\n")
+        with patched(se, PRIVATE=d / "priv", CACHE_DIR=d / "cache", _task_file=lambda t: fake[t][0],
+                     _human_candidates=lambda t: [("target", fake[t][1])],
+                     fresh_cost=lambda t, o, g: {"rlimit": 50.0 if "nb_lemma_" in t.split("ensures x + 1 > x")[1] else 40.0,
+                                                 "rlimit_file": 1.0},
+                     vanilla_wall=lambda t: 1.0, run_pruner=run, wait_mem=lambda w: None), \
+                patched(se.vp, verify_proof=lambda o, c: {"okay": True, "problems": []}):
+            s = se.evaluate_paired(inc, None, cand, None, L, d / "out", parallel=2, workers=1)
+        p_ = s["paired"]
+        # i even: cand prunes (40 vs 50, a win), i odd: inc prunes (a loss)
+        assert (p_["wins"], p_["losses"], p_["ties"]) == (3, 2, 0), p_
+        assert abs(p_["gm_cost_ratio_cand_over_inc"] - (0.8 ** 3 * 1.25 ** 2) ** 0.2) < 1e-12
+        assert s["cand"]["n_improved"] == 3 and s["inc"]["n_improved"] == 2 and s["excluded"] == []
+        assert set(s["per_task"]) == set(L) and (d / "out/cand").is_dir() and (d / "cache").exists()
+        assert [s["per_task"][t]["first"] for t in L] == ["inc", "cand", "inc", "cand", "inc"]
+    finally:
+        shutil.rmtree(d)
+
+
+# ---------------------------------------------------------------- R4 F4: private E split of the verifier's hidden set
+
+def test_e_split_is_private_fixed_and_disjoint():
+    E = tasks.splits()["E"]
+    okset = {t for i, t in enumerate(E) if i % 4 != 1}
+    fake_hb = lambda ids, parallel: {t: {"verify_proof_okay": t in okset, "rule_ok": True} for t in ids}
+    d = Path(tempfile.mkdtemp(prefix="evtest_", dir=str(paths.RUN)))
+    try:
+        with patched(ve, PRIVATE=d, E_SPLIT=d / "verifier_e_split.json"), patched(se, _baselines=fake_hb):
+            s1 = ve.e_split()
+            s2 = ve.e_split()
+            assert s1 == s2 and not set(s1["parents"]) & set(s1["audit"])
+            assert set(s1["parents"]) | set(s1["audit"]) == okset
+            assert abs(len(s1["parents"]) - len(s1["audit"])) <= 1
+            stored = json.loads((d / "verifier_e_split.json").read_text())
+            assert isinstance(stored["seed"], int) and stored["parents"] == s1["parents"]
+            # a task usable only later joins the audit half; the parent half never grows
+            late = next(t for t in E if t not in okset)
+            okset.add(late)
+            s3 = ve.e_split()
+            assert s3["parents"] == s1["parents"] and late in s3["audit"]
+        # another private seed gives another split (with overwhelming probability)
+        d2 = Path(tempfile.mkdtemp(prefix="evtest_", dir=str(paths.RUN)))
+        try:
+            with patched(ve, PRIVATE=d2, E_SPLIT=d2 / "verifier_e_split.json"), patched(se, _baselines=fake_hb):
+                assert ve.e_split()["parents"] != s1["parents"] or len(okset) < 4
+        finally:
+            shutil.rmtree(d2)
+    finally:
+        shutil.rmtree(d)
+
+
+def test_fresh_mutants_fills_n_files_from_few_sources():
+    d = Path(tempfile.mkdtemp())
+    try:
+        m = ve.fresh_mutants(3, d, n_tasks=12, per_task=2, sources=[("X__mod__target", HUMAN, ORIG)],
+                             min_sites=1, n_files=6)
+        assert len(m) == 6 and all(x["kind"] == "mutant" for x in m), m
     finally:
         shutil.rmtree(d)
 
