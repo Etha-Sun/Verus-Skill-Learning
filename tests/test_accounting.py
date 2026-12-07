@@ -225,7 +225,7 @@ def test_proxy_chat_and_stream_usage():
                   == (2000, 1500, 300, 11, 1), f"chat usage {tag}: {u}")
         # cost of a chat record = cost of the same tokens in the Responses shape
         c = batch.log_cost_since(log, 0)
-        want = 2 * batch.token_cost({"input_tokens": 2000, "cached_tokens": 1500, "output_tokens": 300})
+        want = 2 * batch.token_cost({"input_tokens": 2000, "cached_tokens": 1500, "output_tokens": 300}, time.time())
         check(abs(c - want) < 1e-12, f"chat cost {c} != {want}")
         # client disconnects mid-stream: the response is still read and counted
         s = socket.create_connection(("127.0.0.1", port))
@@ -305,6 +305,9 @@ def test_kernel_never_exports_key():
 
 # ---------------------------------------------------------------- spend cap
 
+FLAT = {"cached": 0.15, "uncached": 0.9, "output": 3.0}  # flat test prices (budget.json override)
+
+
 def write_usage(log: Path, tag: str, usd_uncached_mtok: float, t: float | None = None) -> None:
     log.parent.mkdir(parents=True, exist_ok=True)
     with log.open("a") as f:
@@ -333,6 +336,7 @@ def test_spend_cap_arithmetic():
     try:
         # every log of the study counts (another batch's log, a groups log, a ledger entry), records before
         # the study start do not
+        (run / "budget.json").write_text(json.dumps({"price_usd_per_mtok": FLAT}))
         write_usage(run / "episodes/a/usage.jsonl", "a1", 10.0)
         write_usage(run / "episodes/a/usage.jsonl", "a0", 50.0, t=1000.0)
         write_usage(run / "groups/g/episodes/usage.jsonl", "g1", 20.0)
@@ -342,7 +346,7 @@ def test_spend_cap_arithmetic():
         est = batch.study_token_estimate()
         check(abs(est - 0.9 * 60) < 1e-6, f"study estimate {est}")
         check(batch.episode_reserve_usd() == batch.EP_RESERVE_USD, "default reserve")
-        (run / "budget.json").write_text(json.dumps({"episode_reserve_usd": 2.0}))
+        (run / "budget.json").write_text(json.dumps({"episode_reserve_usd": 2.0, "price_usd_per_mtok": FLAT}))
         check(batch.episode_reserve_usd() == 2.0, "reserve override")
         # 54 spent + 2 x (in flight + 1): a slot at cap 57, two in flight (this pid) refuse it
         s1, info = batch.reserve_slot(57.0, "t")
@@ -468,7 +472,7 @@ def test_reuse_and_infra_errors():
 def test_cap_stops_and_flags_missing():
     run = setup_run()
     batch._scan_cache.clear()
-    (run / "budget.json").write_text(json.dumps({"episode_reserve_usd": 1.0}))
+    (run / "budget.json").write_text(json.dumps({"episode_reserve_usd": 1.0, "price_usd_per_mtok": FLAT}))
     for f in run.glob("episodes/*/usage.jsonl"):
         f.unlink()
     for f in run.glob("groups/*/episodes/usage.jsonl"):
@@ -580,6 +584,36 @@ def test_groups_bookkeeping():
     check(seen == [("A", texts["A"])], f"post-hoc inputs {seen}")
     check(set(ph["skipped"]) == {"B__r100", "C__r100"} and ph["n"] == 1, f"post-hoc skipped {ph['skipped']}")
 
+
+
+def test_list_prices_and_transient_resets():
+    """DeepSeek list prices by time of day; transient connection resets are not infra errors."""
+    run = setup_run()
+    (run / "budget.json").unlink(missing_ok=True)
+    import calendar
+    mon_peak = calendar.timegm((2026, 12, 7, 7, 30, 0))     # Monday 07:30 UTC
+    mon_off = calendar.timegm((2026, 12, 7, 12, 0, 0))      # Monday 12:00 UTC
+    sat = calendar.timegm((2026, 12, 12, 7, 30, 0))         # Saturday
+    check(batch.is_peak(mon_peak) and not batch.is_peak(mon_off) and not batch.is_peak(sat), "peak hours")
+    u = {"input_tokens": 3_000_000, "cached_tokens": 2_900_000, "output_tokens": 50_000}
+    pk = batch.token_cost(u, mon_peak)
+    check(abs(pk - (2.9 * 0.044 + 0.1 * 1.32 + 0.05 * 3.96)) < 1e-9, f"peak cost {pk}")
+    check(abs(batch.token_cost(u, mon_off) - pk / 2) < 1e-9, "off-peak is half")
+    check(abs(batch.token_cost(u) - pk) < 1e-9, "unknown time is priced as peak")
+    log = TMP / "transient.jsonl"
+    recs = [{"kind": "start", "id": 1, "tag": "e"}, {"kind": "request", "id": 1, "tag": "e", "t0": 10.0, "t": 10.1,
+                                                     "status": None, "error": "ConnectionResetError: [Errno 104] x"},
+            {"kind": "start", "id": 2, "tag": "e"}, {"kind": "request", "id": 2, "tag": "e", "t0": 12.0, "t": 40.0,
+                                                     "status": 200, "error": None}]
+    log.write_text("".join(json.dumps(r) + "\n" for r in recs))
+    pr = batch.proxy_requests(log, "e")
+    check(pr["transient"] == 1 and batch.infra_error(pr) is None, f"retried reset is transient: {pr}")
+    # the same reset as the last request (no later success), or a slow one: infrastructure failure
+    log.write_text("".join(json.dumps(r) + "\n" for r in [recs[2], recs[3], recs[0],
+                                                           {**recs[1], "t0": 50.0, "t": 50.1}]))
+    check(batch.infra_error(batch.proxy_requests(log, "e")) is not None, "reset at the end is an infra error")
+    log.write_text("".join(json.dumps(r) + "\n" for r in [recs[0], {**recs[1], "t": 30.0}, recs[2], {**recs[3], "t0": 31.0, "t": 60.0}]))
+    check(batch.infra_error(batch.proxy_requests(log, "e")) is not None, "a slow reset is an infra error")
 
 def main() -> int:
     tests = [v for k, v in globals().items() if k.startswith("test_") and callable(v)]

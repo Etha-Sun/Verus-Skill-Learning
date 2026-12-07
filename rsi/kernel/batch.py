@@ -15,9 +15,12 @@
       + reserve x (episodes in flight in any batch of the study + 1)   must stay <= --cap-usd.
   Concurrent batches see each other through RUN/inflight/ and the usage-log ledger
   RUN/usage_logs.txt. Reserve = max(EP_RESERVE_USD, p95 of the per-episode estimates in the
-  study's logs). EP_RESERVE_USD = 1.75: per-episode estimates (PRICES) of the 36 proxy-logged
-  episodes of 2026-12-06/07 had p90 1.15, p95 1.66, max 1.74 USD (completed episodes of
-  aggressive-speed e9 dev_v1 from Codex usage: max 1.63).
+  study's logs). EP_RESERVE_USD = 0.75: with DeepSeek's list prices (PRICES, peak) the heaviest
+  of the study's first 30 episodes costs $0.54. The estimate matches the balance difference
+  (2026-12-07 05:50: $8.60 vs $8.72); before, flat guessed prices overestimated it up to 3x.
+- Episodes start only off-peak when RUN/budget.json has "offpeak_only" (peak costs 2x).
+- A connection reset before any response that the agent's client retried successfully is
+  transient (counted in proxy_requests, not an infrastructure failure).
 - An episode whose proxy log shows an API / infrastructure failure (non-2xx upstream status,
   connection error, rejected request, no successful request) or that crashed is marked
   `infra_error` in result.json, retried up to INFRA_ATTEMPTS times in all, never reused, and
@@ -56,7 +59,7 @@ from kernel import episode as ep, paths, tasks  # noqa: E402
 from kernel import sandbox as sbx  # noqa: E402
 
 PROXY = paths.REPO / "verus-speed/usage_proxy.py"
-EP_RESERVE_USD = 1.75
+EP_RESERVE_USD = 0.75  # peak-priced heaviest episode seen: $0.54 (2026-12-07 prices)
 INFRA_ATTEMPTS = 3
 INFRA_BACKOFF_S = 60  # x attempt number, before a retry
 PROXY_DRAIN_S = 900  # proxy's upstream timeout: a killed episode's last response is read to its end
@@ -102,10 +105,20 @@ def study_start_t() -> float:
 
 # ---------------------------------------------------------------- token estimate
 
-# Conservative per-million-token prices for the spend cap (the USD balance lags by minutes,
-# so a cap on the balance alone overshoots). Calibrated against balance differences of large
-# batches; override in RUN/budget.json {"price_usd_per_mtok": {...}}.
-PRICES = {"cached": 0.15, "uncached": 0.90, "output": 3.00}  # aborted baseline v1: estimate x1.4 of balance diff
+# DeepSeek list prices of deepseek-v4-pro, USD per million tokens (api-docs.deepseek.com,
+# read 2026-12-07): peak hours (01:00-04:00 and 06:00-10:00 UTC, Monday-Friday) cost twice
+# the off-peak rate. Chinese public holidays (off-peak) are priced as peak, and the cheaper
+# deepseek-flash is priced as v4-pro: both errors overestimate. Checked against the balance:
+# the aborted baseline v1 (peak) and the first 15 episodes of baseline G0 (off-peak).
+# Override in RUN/budget.json {"price_usd_per_mtok": {"cached": .., "uncached": .., "output": ..}}
+# (then a flat price at all hours).
+PRICES = {"cached": 0.044, "uncached": 1.32, "output": 3.96}  # peak
+PEAK_UTC_HOURS = ((1, 4), (6, 10))
+
+
+def is_peak(t: float) -> bool:
+    d = datetime.datetime.fromtimestamp(t, datetime.timezone.utc)
+    return d.weekday() < 5 and any(a <= d.hour < b for a, b in PEAK_UTC_HOURS)
 
 
 def budget_cfg() -> dict:
@@ -113,21 +126,26 @@ def budget_cfg() -> dict:
     return json.loads(b.read_text()) if b.exists() else {}
 
 
-def prices() -> dict:
-    return {**PRICES, **budget_cfg().get("price_usd_per_mtok", {})}
+def prices(t: float | None = None) -> dict:
+    flat = budget_cfg().get("price_usd_per_mtok")
+    if flat:
+        return {**PRICES, **flat}
+    f = 1.0 if t is None or is_peak(t) else 0.5
+    return {k: v * f for k, v in PRICES.items()}
 
 
-def token_cost(u: dict) -> float:
-    pr = prices()
+def token_cost(u: dict, t: float | None = None) -> float:
+    pr = prices(t)
     cached = u.get("cached_tokens", 0)
     return (cached * pr["cached"] + max(0, u.get("input_tokens", 0) - cached) * pr["uncached"]
             + u.get("output_tokens", 0) * pr["output"]) / 1e6
 
 
-def usage_cost(u: dict) -> float:
-    """Cost of one logged usage object (Responses shape; the proxy normalizes Chat Completions)."""
+def usage_cost(u: dict, t: float | None = None) -> float:
+    """Cost of one logged usage object (Responses shape; the proxy normalizes Chat Completions),
+    priced at the request's start time t (None: peak)."""
     return token_cost({"input_tokens": u.get("input_tokens", 0) or 0, "output_tokens": u.get("output_tokens", 0) or 0,
-                       "cached_tokens": (u.get("input_tokens_details") or {}).get("cached_tokens", 0) or 0})
+                       "cached_tokens": (u.get("input_tokens_details") or {}).get("cached_tokens", 0) or 0}, t)
 
 
 def records(log: Path):
@@ -144,7 +162,7 @@ def records(log: Path):
 
 def log_cost_since(log: Path, t0: float) -> float:
     """Estimated cost of every response recorded in a proxy log after t0 (all tags)."""
-    return sum(usage_cost(x["usage"]) for x in records(log)
+    return sum(usage_cost(x["usage"], x.get("t0") or x.get("t")) for x in records(log)
                if isinstance(x.get("usage"), dict) and x.get("t", 0) >= t0)
 
 
@@ -171,7 +189,7 @@ def _scan_log(log: Path, t0: float) -> tuple[float, dict]:
             except ValueError:
                 continue
             if isinstance(x, dict) and isinstance(x.get("usage"), dict) and x.get("t", 0) >= t0:
-                usd = usage_cost(x["usage"])
+                usd = usage_cost(x["usage"], x.get("t0") or x.get("t"))
                 c[2] += usd
                 c[3][x.get("tag")] = c[3].get(x.get("tag"), 0.0) + usd
         c[0] += end
@@ -298,6 +316,11 @@ def proxy_usage(log: Path, tag: str) -> dict:
     return pu
 
 
+TRANSIENT_MAX_S = 5.0
+TRANSIENT_ERRORS = {"ConnectionResetError", "ConnectionRefusedError", "RemoteDisconnected", "SSLEOFError",
+                    "SSLZeroReturnError", "BrokenPipeError", "ConnectionAbortedError"}
+
+
 def proxy_requests(log: Path, tag: str) -> dict:
     """Requests of one episode attempt as the proxy saw them."""
     started, ended, rejected, unauth = set(), {}, [], 0
@@ -315,6 +338,19 @@ def proxy_requests(log: Path, tag: str) -> dict:
             rejected.append(x.get("reason"))
     statuses: dict[str, int] = {}
     ok, errors = 0, []
+    pending = len(started - set(ended))
+    # A connection reset before any response (status None, within TRANSIENT_MAX_S) that the
+    # client retried successfully afterwards is transient: the agent lost a few seconds, not its
+    # run. It is counted, not treated as an infrastructure failure (2026-12-07: 7 of 799 requests
+    # of the baseline G0 were such resets, which made 3 of 15 episodes infra_error).
+    good_t0 = sorted(e.get("t0", 0) for e in ended.values()
+                     if isinstance(e.get("status"), int) and 200 <= e["status"] < 300 and not e.get("error"))
+    transient = []
+    for k, e in list(ended.items()):
+        if (e.get("status") is None and e.get("error") and str(e["error"]).split(":")[0] in TRANSIENT_ERRORS
+                and e.get("t", 0) - e.get("t0", 0) <= TRANSIENT_MAX_S and any(t > e.get("t", 0) for t in good_t0)):
+            transient.append(e["error"])
+            del ended[k]
     for e in ended.values():
         s = e.get("status")
         statuses[str(s)] = statuses.get(str(s), 0) + 1
@@ -324,7 +360,8 @@ def proxy_requests(log: Path, tag: str) -> dict:
             ok += 1
         elif e.get("error"):
             errors.append(e["error"])
-    return {"requests": len(ended), "ok": ok, "pending": len(started - set(ended)), "statuses": statuses,
+    return {"requests": len(ended) + len(transient), "ok": ok, "pending": pending,
+            "transient": len(transient), "transient_errors": transient[:3], "statuses": statuses,
             "errors": errors[:5], "rejected": rejected[:5], "n_rejected": len(rejected),
             "n_rejected_unauthenticated": unauth}
 
@@ -482,9 +519,13 @@ def prepare_out(config: Path, task_ids: list[str], reps: list[int], out: Path, *
 
 
 def run_jobs(jobs: list[tuple[Path, Path, str, int]], log_dir: Path, *, workers: int, budget: int, model: str,
-             effort: str, label: str, cap_usd: float) -> Results:
+             effort: str, label: str, cap_usd: float, allow_peak: bool | None = None) -> Results:
     """Run (config, out_dir, task_id, rep) jobs in the given order through one proxy (one pool:
-    jobs listed together start together). Returns Results (see the module doc)."""
+    jobs listed together start together). Returns Results (see the module doc).
+    allow_peak False (default: RUN/budget.json "offpeak_only"): no episode starts in DeepSeek's
+    peak hours (twice the price); workers wait, running episodes finish."""
+    if allow_peak is None:
+        allow_peak = not budget_cfg().get("offpeak_only", False)
     ep.prepare_kernel_ro()
     log_dir.mkdir(parents=True, exist_ok=True)
     log = log_dir / "usage.jsonl"
@@ -505,6 +546,9 @@ def run_jobs(jobs: list[tuple[Path, Path, str, int]], log_dir: Path, *, workers:
         while True:
             if stop.is_set():
                 return None
+            if not allow_peak and is_peak(time.time() + 60):
+                time.sleep(60)
+                continue
             with _lock:
                 ok = free_gb() >= 40 + 3 * running[0]
                 if ok:
@@ -611,10 +655,10 @@ def run_jobs(jobs: list[tuple[Path, Path, str, int]], log_dir: Path, *, workers:
 
 
 def run_batch(config: Path, task_ids: list[str], reps: list[int], out: Path, *, workers: int, budget: int,
-              model: str, effort: str, label: str, cap_usd: float) -> Results:
+              model: str, effort: str, label: str, cap_usd: float, allow_peak: bool | None = None) -> Results:
     prepare_out(config, task_ids, reps, out, budget=budget, model=model, effort=effort, label=label)
     res = run_jobs([(config, out, t, r) for r in reps for t in task_ids], out, workers=workers, budget=budget,
-                   model=model, effort=effort, label=label, cap_usd=cap_usd)
+                   model=model, effort=effort, label=label, cap_usd=cap_usd, allow_peak=allow_peak)
     (out / "batch_status.json").write_text(json.dumps(res.status(), indent=1, default=str))
     return res
 
@@ -631,9 +675,11 @@ def main() -> None:
     ap.add_argument("--effort", default="max")
     ap.add_argument("--label", required=True)
     ap.add_argument("--cap-usd", type=float, required=True)
+    ap.add_argument("--allow-peak", action="store_true", help="start episodes in DeepSeek peak hours too")
     a = ap.parse_args()
     res = run_batch(a.config.resolve(), resolve_tasks(a.tasks), a.reps, a.out.resolve(), workers=a.workers,
-                    budget=a.budget, model=a.model, effort=a.effort, label=a.label, cap_usd=a.cap_usd)
+                    budget=a.budget, model=a.model, effort=a.effort, label=a.label, cap_usd=a.cap_usd,
+                    allow_peak=True if a.allow_peak else None)
     print(json.dumps(res.status(), default=str)[:3000])
 
 
