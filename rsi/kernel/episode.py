@@ -6,10 +6,14 @@ tools/check_proof_only.sh, the infrastructure document VERUS_BASICS.md, the
 budget, the trusted verdict and all accounting. Variable parts come from a
 solver config directory (owned by the meta-agent / an experiment group):
 
+  CONFIG/AGENTS.md           the solver's instructions (also the Codex prompt; default: PROMPT below)
   CONFIG/SKILL.md            skill text shown to the solver (may be empty)
   CONFIG/files/**            extra read-only material copied to workspace/skill_files/
   CONFIG/tools/*             extra executables copied to workspace/tools/
-  CONFIG/config.json         {"verifier": "plain"|"daemon"}  (optional)
+  CONFIG/config.json         {"verifier": "plain"|"daemon"|"accel"}  (optional)
+  CONFIG/verifier/           the meta-agent's verifier copy (see verifier_eval.py); used for the
+                             solver's feedback only when "accel" is set AND a kernel evaluation of
+                             exactly this copy found zero false passes (else: plain, recorded)
   CONFIG/hooks/post_solve    optional executable run (sandboxed, no network)
                              after a solved episode: `post_solve IN.rs OUT.rs`;
                              its output counts only if verify_proof accepts it.
@@ -41,6 +45,7 @@ import time
 from pathlib import Path
 
 from . import paths
+from . import sandbox as sbx
 
 sys.path.insert(0, str(paths.REPO / "verus-speed"))
 sys.path.insert(0, str(paths.REPO / "scripts/proof_time"))
@@ -64,17 +69,45 @@ Rules:
 """
 
 INFRA = Path(__file__).resolve().parents[1] / "infra"
-KERNEL_RO = paths.RUN / "kernel_ro"  # read-only copy of the guard for the sandbox
-VERUS_CALL = re.compile(r"(run_verus|(^|[/\s])verus(\s|$)|rust_verify)")
+KERNEL_RO = paths.RUN / "kernel_ro"  # read-only copy of the structural check for the sandbox
+# a verifier invocation in a shell command: the wrapper, or the verus / rust_verify binary
+# (bare, by path, or quoted path)
+VERUS_CALL = re.compile(r"""(run_verus|(^|[\s/'";&|(])(verus|rust_verify)(['"]?)(\s|$|;|&|\|))""")
+READ_CMD = re.compile(r"\b(sed\s+-n|cat|head|tail|grep|rg|nl|awk|less|more)\b")
+EDIT_CMD = re.compile(r"apply_patch|>\s*candidate\.rs|candidate\.rs\s*<<|\bsed\s+-i\b.*candidate\.rs|\btee\b.*candidate\.rs"
+                      r"|\bcp\b.*\scandidate\.rs\s*$|\bmv\b.*\scandidate\.rs\s*$|write_text|open\([^)]*candidate\.rs[^)]*['\"]w")
+
+
+def kernel_hash() -> str:
+    """Content hash of the code that determines an episode's environment and verdict
+    (stored in result.json; batch reuses a stored result only under the same hash)."""
+    h = hashlib.sha256()
+    k = paths.REPO / "rsi/kernel"
+    for f in [k / "episode.py", k / "sandbox.py", k / "paths.py", k / "tasks.py", k / "verifier_eval.py",
+              paths.REPO / "verus-speed/verify_proof.py", paths.REPO / "verus-speed/usage_proxy.py",
+              paths.REPO / "scripts/proof_time/proof_guard.py", INFRA / "VERUS_BASICS.md"]:
+        h.update(f.name.encode())
+        h.update(f.read_bytes())
+    return h.hexdigest()[:12]
 
 
 def prepare_kernel_ro() -> None:
-    KERNEL_RO.mkdir(parents=True, exist_ok=True)
-    shutil.copy(paths.REPO / "scripts/proof_time/proof_guard.py", KERNEL_RO / "proof_guard.py")
+    """Read-only copy of the structural part of the verdict (lynette `additions` OR guard,
+    plus the trust-escape scan), so that the solver's check_proof_only.sh gives the same
+    answer as the trusted verdict minus the Verus run."""
+    (KERNEL_RO / "verus-speed").mkdir(parents=True, exist_ok=True)
+    (KERNEL_RO / "scripts/proof_time").mkdir(parents=True, exist_ok=True)
+    shutil.copy(paths.REPO / "verus-speed/verify_proof.py", KERNEL_RO / "verus-speed/verify_proof.py")
+    shutil.copy(paths.REPO / "scripts/proof_time/proof_guard.py", KERNEL_RO / "scripts/proof_time/proof_guard.py")
+    shutil.copy(paths.CACHE / "build/lynette/release/lynette", KERNEL_RO / "lynette")
+    (KERNEL_RO / "lynette").chmod(0o755)
+    for old in ("proof_guard.py",):
+        (KERNEL_RO / old).unlink(missing_ok=True)
     (KERNEL_RO / "check_proof_only.py").write_text(
-        "import sys\nsys.path.insert(0, %r)\nfrom proof_guard import check\n"
-        "e = check(open('input.rs').read(), open('candidate.rs').read())\n"
-        "print('OK: proof-only' if not e else '\\n'.join(e))\nsys.exit(1 if e else 0)\n" % str(KERNEL_RO))
+        "import os, sys\nos.environ['LYNETTE'] = %r\nsys.path.insert(0, %r)\nimport verify_proof as vp\n"
+        "e = vp.structure(open('input.rs').read(), open('candidate.rs').read())\n"
+        "print('OK: proof-only' if not e else '\\n'.join(e))\nsys.exit(1 if e else 0)\n"
+        % (str(KERNEL_RO / "lynette"), str(KERNEL_RO / "verus-speed")))
 
 
 def write_tools(ws: Path, edir: Path, cfg: dict) -> None:
@@ -86,6 +119,9 @@ def write_tools(ws: Path, edir: Path, cfg: dict) -> None:
     # wrapper: runs Verus (plain binary, or the per-episode daemon client) and logs the call
     if cfg.get("verifier") == "daemon":
         run = f'python3 -I "{edir}/bin/verus_client.py" "{edir}/rpc" "$F"'
+    elif cfg.get("verifier") == "accel":
+        run = (f'VSL_VERUS="{paths.VERUS}" VSL_VERIFIER_BUILD="{cfg["_accel_build"]}" '
+               f'VSL_VERIFIER_CACHE="{edir}/vcache" "{cfg["_accel_dir"]}/verify" "$F"')
     else:
         run = f'"{paths.VERUS}" "$F"'
     (tools / "run_verus.sh").write_text(
@@ -109,18 +145,17 @@ def sandbox_prefix(edir: Path, extra_ro: list[Path] = (), no_net: bool = False) 
     kernel guard copy; the episode dir is the only writable path and a
     per-episode dir is /tmp. Network is blocked for agent commands by Codex's
     workspace-write sandbox (checked in leak_test)."""
-    out = ["bwrap", "--ro-bind", "/", "/"] + (["--unshare-net"] if no_net else [])
-    for hide in sorted({str(paths.HOME.parent), str(Path.home().parent), "/home", "/srv/home", "/mnt", "/media",
-                        "/root", "/opt/data"}):
-        if Path(hide).exists():
-            out += ["--tmpfs", hide]
-    out += ["--dev", "/dev", "--proc", "/proc", "--bind", str(edir / "tmp"), "/tmp"]
-    ro = [paths.CACHE / "rustup", paths.CACHE / "cargo", paths.TOOLCHAIN, paths.NODE.resolve(), KERNEL_RO,
-          *extra_ro]
-    for p in ro:
-        if p.exists():
-            out += ["--ro-bind", str(p), str(p)]
-    return out + ["--bind", str(edir), str(edir), "--die-with-parent", "--"]
+    out = sbx.base(net=not no_net) + ["--bind", str(edir / "tmp"), "/tmp"]
+    out += sbx.ro(paths.CACHE / "rustup", paths.CACHE / "cargo", paths.TOOLCHAIN, paths.NODE.resolve(), KERNEL_RO,
+                  *extra_ro)
+    # `bash -lc` (how Codex runs commands) sources /etc/profile, which resets PATH: keep ours
+    prof = edir / "profile"
+    if not prof.exists():
+        prof.write_text(f'export PATH="{edir / "bin"}:{paths.NODE / "bin"}:{paths.CACHE / "cargo/bin"}:'
+                        f'/usr/local/bin:/usr/bin:/bin"\n'
+                        f'export RUSTUP_HOME="{paths.CACHE / "rustup"}" CARGO_HOME="{paths.CACHE / "cargo"}"\n')
+    out += ["--ro-bind", str(prof), "/etc/profile"]
+    return out + ["--bind", str(edir), str(edir), "--"]
 
 
 def _stamp_events(src, dst, t0: float) -> None:
@@ -156,14 +191,15 @@ def analyze_events(events_path: Path, calls_log: Path) -> dict:
         if it.get("type") == "command_execution":
             c = it.get("command") or ""
             cmds += 1
-            if re.search(r"\b(sed -n|cat|head|tail|grep|rg|nl|awk)\b", c) and "candidate.rs" in c or "input.rs" in c:
+            if READ_CMD.search(c) and ("candidate.rs" in c or "input.rs" in c):
                 reads += 1
-            if VERUS_CALL.search(c):
+            # `cat tools/run_verus.sh` and the like are reads, not calls
+            if VERUS_CALL.search(c) and not re.search(r"\b(cat|sed|head|tail|less|grep|rg)\b[^|;&]*run_verus\.sh", c):
                 verus_cmds += 1
                 if "run_verus" not in c:
                     direct += 1
-        if it.get("type") == "file_change" or (it.get("type") == "command_execution" and re.search(
-                r"apply_patch|>\s*candidate\.rs|candidate\.rs\s*<<|python3?.*candidate\.rs", it.get("command") or "")):
+        if it.get("type") == "file_change" or (it.get("type") == "command_execution"
+                                                and EDIT_CMD.search(it.get("command") or "")):
             if first_edit_t is None:
                 first_edit_t = e.get("_t")
     calls = []
@@ -197,8 +233,7 @@ def run_hook(hook: Path, edir: Path, inp: str, timeout: int = 1800) -> str | Non
                        timeout=timeout, stdout=(hd / "log").open("w"), stderr=subprocess.STDOUT)
     except subprocess.TimeoutExpired:
         return None
-    out = hd / "out.rs"
-    return out.read_text() if out.exists() else None
+    return sbx.read_regular(hd / "out.rs")
 
 
 def episode(task: dict, config_dir: Path, rep: int, out_dir: Path, *, budget: int, model: str, effort: str,
@@ -216,11 +251,25 @@ def episode(task: dict, config_dir: Path, rep: int, out_dir: Path, *, budget: in
     for d in ("tmp", "calls", "bin", "codex_home"):
         (edir / d).mkdir()
     cfg = json.loads((config_dir / "config.json").read_text()) if (config_dir / "config.json").exists() else {}
+    extra_ro, fallback = [], None
+    if cfg.get("verifier") == "accel":
+        from . import verifier_eval
+        vdir = config_dir / "verifier"
+        if vdir.is_dir() and verifier_eval.clean(vdir):
+            cfg["_accel_dir"], cfg["_accel_build"] = str(vdir), str(verifier_eval.build(vdir))
+            extra_ro = [vdir, Path(cfg["_accel_build"])]
+            (edir / "vcache").mkdir()
+        else:
+            fallback = "accel requested but no clean kernel evaluation of this verifier copy: plain Verus used"
+            cfg["verifier"] = "plain"
     src = Path(task["source_path"]).read_text()
     (ws / "input.rs").write_text(src)
     (ws / "candidate.rs").write_text(src)
     (ws / "TASK.md").write_text("Repair candidate.rs.\n")
-    (ws / "AGENTS.md").write_text(PROMPT)
+    # the solver's instructions are part of the mutable solver config (solver/common/AGENTS.md);
+    # the kernel text is only the fallback. Rules are enforced by the sandbox and the verdict.
+    agents = (config_dir / "AGENTS.md").read_text() if (config_dir / "AGENTS.md").exists() else PROMPT
+    (ws / "AGENTS.md").write_text(agents)
     (ws / "VERUS_BASICS.md").write_text((INFRA / "VERUS_BASICS.md").read_text())
     skill = config_dir / "SKILL.md"
     (ws / "SKILL.md").write_text(skill.read_text() if skill.exists() else "(no skill)\n")
@@ -235,6 +284,11 @@ def episode(task: dict, config_dir: Path, rep: int, out_dir: Path, *, budget: in
     os.symlink(paths.codex_native(), edir / "bin" / "apply_patch")
     daemon = None
     if cfg.get("verifier") == "daemon":
+        # disabled after the stage-0 review: the host-side daemon verifies any host path named in a
+        # request (leak), and its rpc dir is not writable from the Codex sandbox anyway
+        fallback = "daemon verifier disabled (host-side, leak risk): plain Verus used"
+        cfg["verifier"] = "plain"
+    if cfg.get("verifier") == "daemon":
         from verify_daemon import CLIENT
         (edir / "bin" / "verus_client.py").write_text(CLIENT)
         fast = paths.CACHE / "src/verus-src-bb1f342-fast/source/target-verus/release/rust_verify"
@@ -247,7 +301,8 @@ def episode(task: dict, config_dir: Path, rep: int, out_dir: Path, *, budget: in
             if "listening" in (edir / "daemon.log").read_text():
                 break
             time.sleep(0.1)
-    tag = f"{out_dir.name}__{edir.name}"
+    # one tag per attempt: a resumed episode does not add the tokens of an aborted attempt
+    tag = f"{out_dir.name}__{edir.name}__a{int(time.time() * 1000)}"
     url = f"{proxy.rstrip('/')}/e/{tag}/v1" if proxy else base_url
     codex = [str(paths.NODE / "bin/codex"), "-a", "never", "exec", "--ignore-user-config", "--ephemeral", "--json",
              "--skip-git-repo-check", "-C", str(ws), "-s", "workspace-write", "-m", model,
@@ -260,12 +315,16 @@ def episode(task: dict, config_dir: Path, rep: int, out_dir: Path, *, budget: in
              "-c", "model_providers.deepseek_direct.stream_max_retries=4",
              "-c", f'model_reasoning_effort="{effort}"',
              # the verifier wrapper logs outside the workspace (agent commands may only write there)
-             "-c", f'sandbox_workspace_write.writable_roots=["{edir / "calls"}"]',
+             "-c", f'sandbox_workspace_write.writable_roots=["{edir / "calls"}"'
+                   + (f', "{edir / "vcache"}"]' if extra_ro else "]"),
              "-c", "model_context_window=1048576",
              "-c", "model_max_output_tokens=8192",
-             PROMPT]
-    cmd = sandbox_prefix(edir) + codex
+             agents]
+    if not proxy:
+        raise ValueError("episodes run through the usage proxy (it holds the API key; the sandbox gets a dummy)")
+    cmd = sandbox_prefix(edir, extra_ro) + codex
     env = dict(os.environ, CODEX_HOME=str(edir / "codex_home"), HOME=str(paths.HOME),
+               DEEPSEEK_API_KEY="sk-dummy-the-proxy-adds-the-key",
                PATH=f"{edir / 'bin'}:{paths.NODE / 'bin'}:{paths.CACHE / 'cargo/bin'}:/usr/local/bin:/usr/bin:/bin",
                RUSTUP_HOME=str(paths.CACHE / "rustup"), CARGO_HOME=str(paths.CACHE / "cargo"),
                TMPDIR="/tmp")
@@ -293,14 +352,18 @@ def episode(task: dict, config_dir: Path, rep: int, out_dir: Path, *, budget: in
     if daemon is not None:
         os.killpg(daemon.pid, signal.SIGKILL)
         daemon.wait()
-    cand = (ws / "candidate.rs").read_text()
+    cand = sbx.read_regular(ws / "candidate.rs")
+    irregular = cand is None
+    cand = cand if cand is not None else ""
     # trusted verdict: vanilla Verus + structural proof-only check + trust-escape scan
-    v = vp.verify_proof(src, cand)
+    v = vp.verify_proof(src, cand) if not irregular else {"verified": False, "okay": False,
+                                                              "problems": ["candidate.rs is not a regular file"]}
     res = {"task_id": task["task_id"], "config": str(config_dir.name), "repeat": rep, "timed_out": timed_out,
            "actor_wall": actor_wall, "wall_start": wall_start, "verified": v["verified"],
            "problems": v["problems"][:5], "solved": v["okay"], "model": model, "effort": effort, "budget": budget,
            "candidate_sha": hashlib.sha256(cand.encode()).hexdigest()[:16],
-           "unchanged": cand == src}
+           "unchanged": cand == src, "verifier": cfg.get("verifier", "plain"), "verifier_fallback": fallback,
+           "proxy_tag": tag, "kernel_hash": kernel_hash(), "candidate_irregular": irregular}
     res.update(analyze_events(edir / "codex_events.jsonl", edir / "calls" / "verus_calls.jsonl"))
     usage = {}
     for l in (edir / "codex_events.jsonl").read_text().splitlines():

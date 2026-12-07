@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Seed verifier copy: vanilla Verus, unchanged. Contract: kernel/verifier_eval.py.
+exec "$VSL_VERUS" "$@"

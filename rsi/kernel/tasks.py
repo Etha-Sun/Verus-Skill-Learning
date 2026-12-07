@@ -82,36 +82,35 @@ def human_proof_path(task_id: str) -> Path:
 def human_regions(task_id: str, source: str, human: str, mode: str) -> str:
     """mode "target": the target fn(s) plus fns that do not exist in the source
     (helper lemmas the human proof adds); mode "changed": every fn whose body
-    differs from the source (the older evolve/prepare.py rule)."""
+    differs from the source (the older evolve/prepare.py rule). Raw text (doc
+    comments are attributes for lynette, so nothing is stripped)."""
     import sys
     sys.path.insert(0, str(paths.REPO / "scripts/proof_time"))
-    from proof_guard import items, strip_comments
+    from proof_guard import items
     target = task_id.rsplit("__", 1)[-1]
-    h, s = strip_comments(human), strip_comments(source)
-    src_items = items(s)
+    src_items = items(source)
     src_names = {it[0] for it in src_items}
     src_bodies = {(it[0], " ".join(it[3].split())) for it in src_items}
     if mode == "target":
         keep = lambda it: it[0] == target or it[0] not in src_names
     else:
         keep = lambda it: it[0] == target or (it[0], " ".join(it[3].split())) not in src_bodies
-    return "\n\n".join(h[it[4]:it[5]] for it in items(h) if keep(it)) + "\n"
+    return "\n\n".join(human[it[4]:it[5]] for it in items(human) if keep(it)) + "\n"
 
 
 def human_proof_candidates(task_id: str) -> list[tuple[str, str]]:
     """Task file with the target fn replaced by the human one: [(mode, text)]."""
     import sys
     sys.path.insert(0, str(paths.REPO / "scripts/proof_time"))
-    from proof_guard import items, strip_comments
+    from proof_guard import items
     source = Path(task(task_id)["source_path"]).read_text()
     human = human_proof_path(task_id).read_text()
     target = task_id.rsplit("__", 1)[-1]
-    s = strip_comments(source)
-    it = [x for x in items(s) if x[0] == target]
+    it = [x for x in items(source) if x[0] == target]
     if len(it) != 1:
         return []
     out = []
     for mode in ("target", "changed"):
         reg = human_regions(task_id, source, human, mode)
-        out.append((mode, s[:it[0][4]] + reg + s[it[0][5]:]))
+        out.append((mode, source[:it[0][4]] + reg + source[it[0][5]:]))
     return out

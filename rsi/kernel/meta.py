@@ -21,6 +21,7 @@ import time
 from pathlib import Path
 
 from . import paths
+from . import sandbox as sbx
 
 CLAUDE_HOME = Path(os.environ.get("VSL_CLAUDE_HOME", str(Path("/home") / os.environ.get("USER", ""))))
 MODEL = "claude-opus-5-5"
@@ -35,27 +36,37 @@ def project_slug(p: Path) -> str:
     return re.sub(r"[^A-Za-z0-9]", "-", str(p))
 
 
+# Claude Code state that holds other sessions' transcripts, prompts and file snapshots
+# (they mention benchmark paths and may quote proofs): hidden from the meta-agent.
+CLAUDE_PRIVATE = ("projects", "file-history", "session-env", "sessions", "shell-snapshots", "backups", "plugins",
+                  "remote", "todos", "plans", "downloads", "cache", "statsig", "ide", "debug")
+
+
 def sandbox(state: Path, scratch: Path, ro: list[Path]) -> list[str]:
-    out = ["bwrap", "--ro-bind", "/", "/"]
-    for hide in ("/home", "/srv/home", "/mnt", "/media", "/root"):
-        if Path(hide).exists():
-            out += ["--tmpfs", hide]
-    out += ["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
     ch = CLAUDE_HOME
-    out += ["--bind", str(ch / ".claude"), str(ch / ".claude"),
-            "--bind", str(ch / ".claude.json"), str(ch / ".claude.json")]
-    for p in (ch / ".local", ch / "software/claude-code", paths.NODE.resolve(), paths.CACHE / "rustup",
-              paths.CACHE / "cargo", paths.TOOLCHAIN, paths.CACHE / "build", *ro):
-        if p.exists():
-            out += ["--ro-bind", str(p), str(p)]
-    # mask Claude Code's per-project auto memory for the state dir (NOTES.md is the improver's memory)
-    mem = ch / ".claude/projects" / project_slug(state) / "memory"
-    empty = scratch / ".empty_memory"
-    empty.mkdir(parents=True, exist_ok=True)
-    mem.mkdir(parents=True, exist_ok=True)
-    out += ["--ro-bind", str(empty), str(mem)]
-    out += ["--bind", str(state), str(state), "--bind", str(scratch), str(scratch), "--chdir", str(state),
-            "--die-with-parent", "--"]
+    scratch.mkdir(parents=True, exist_ok=True)
+    out = sbx.base(net=True, dns=True) + ["--tmpfs", "/tmp"]
+    # ~/.claude stays writable for OAuth token refresh (.credentials.json is rewritten in place)
+    out += ["--bind", str(ch / ".claude"), str(ch / ".claude")]
+    for d in CLAUDE_PRIVATE:
+        if (ch / ".claude" / d).is_dir():
+            out += ["--tmpfs", str(ch / ".claude" / d)]
+    empty = scratch / ".empty"
+    empty.write_text("")
+    if (ch / ".claude/history.jsonl").exists():
+        out += ["--ro-bind", str(empty), str(ch / ".claude/history.jsonl")]
+    # a private copy of ~/.claude.json (per-project history lives there)
+    cj = scratch / ".claude.json"
+    if not cj.exists() and (ch / ".claude.json").exists():
+        d = json.loads((ch / ".claude.json").read_text())
+        d.pop("projects", None)
+        d.pop("history", None)
+        cj.write_text(json.dumps(d))
+    if cj.exists():
+        out += ["--bind", str(cj), str(ch / ".claude.json")]
+    out += sbx.ro(ch / ".local", ch / "software/claude-code", paths.NODE.resolve(), paths.CACHE / "rustup",
+                  paths.CACHE / "cargo", paths.TOOLCHAIN, paths.CACHE / "build", *ro)
+    out += sbx.rw(state, scratch) + ["--chdir", str(state), "--"]
     return out
 
 
@@ -70,7 +81,8 @@ def call(prompt: str, state: Path, scratch: Path, ro: list[Path], log_prefix: Pa
     cmd = sandbox(state, scratch, ro) + [
         str(CLAUDE_HOME / ".local/bin/claude"), "-p", prompt, "--model", model, "--effort", effort,
         "--dangerously-skip-permissions", "--output-format", "stream-json", "--verbose",
-        "--disallowedTools", "WebFetch", "WebSearch"]
+        "--disallowedTools", "WebFetch", "WebSearch", "--strict-mcp-config", "--setting-sources", "project",
+        "--no-session-persistence"]
     wait = 300
     t_all = time.monotonic()
     for attempt in range(1, max_tries + 1):

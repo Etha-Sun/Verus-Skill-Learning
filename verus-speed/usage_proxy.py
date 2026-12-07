@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import http.client
 import json
+import os
 import threading
 import time
 import urllib.parse
@@ -25,7 +26,7 @@ HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", 
        "transfer-encoding", "upgrade", "host", "content-length", "accept-encoding"}
 
 
-def make_handler(upstream: str, log_path: str, lock: threading.Lock):
+def make_handler(upstream: str, log_path: str, lock: threading.Lock, auth_env: str | None = None):
     up = urllib.parse.urlparse(upstream)
 
     def record(tag: str, usage: dict, t0: float | None = None) -> None:
@@ -59,6 +60,9 @@ def make_handler(upstream: str, log_path: str, lock: threading.Lock):
             n = int(self.headers.get("content-length") or 0)
             body = self.rfile.read(n) if n else None
             hdrs = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
+            if auth_env:  # the client holds a dummy key; the real one never enters its environment
+                hdrs = {k: v for k, v in hdrs.items() if k.lower() != "authorization"}
+                hdrs["Authorization"] = f"Bearer {os.environ[auth_env]}"
             conn = http.client.HTTPSConnection(up.hostname, up.port or 443, timeout=900)
             try:
                 conn.request(self.command, (up.path.rstrip("/") + rest), body=body, headers=hdrs)
@@ -117,8 +121,10 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=18555)
     ap.add_argument("--log", required=True)
     ap.add_argument("--upstream", default="https://api.deepseek.com")
+    ap.add_argument("--inject-auth-env", help="replace the client's Authorization with Bearer $NAME")
     a = ap.parse_args()
-    srv = ThreadingHTTPServer(("127.0.0.1", a.port), make_handler(a.upstream, a.log, threading.Lock()))
+    srv = ThreadingHTTPServer(("127.0.0.1", a.port), make_handler(a.upstream, a.log, threading.Lock(),
+                                                                  a.inject_auth_env))
     srv.daemon_threads = True
     print("listening", a.port, flush=True)
     srv.serve_forever()

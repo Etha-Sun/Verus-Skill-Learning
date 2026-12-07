@@ -33,7 +33,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from kernel import paths, tasks  # noqa: E402
+from kernel import paths, tasks, sandbox as sbx  # noqa: E402
 
 sys.path.insert(0, str(paths.REPO / "verus-speed"))
 sys.path.insert(0, str(paths.REPO / "scripts/proof_time"))
@@ -66,16 +66,32 @@ def free_gb() -> float:
     return 0.0
 
 
-def sandbox(pruner: Path, work: Path) -> list[str]:
-    out = ["bwrap", "--ro-bind", "/", "/", "--unshare-net"]
-    for hide in ("/home", "/srv/home", "/mnt", "/media", "/root"):
-        if Path(hide).exists():
-            out += ["--tmpfs", hide]
-    out += ["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
-    for p in (paths.CACHE / "rustup", paths.CACHE / "cargo", paths.TOOLCHAIN, paths.CACHE / "build", pruner):
-        if p.exists():
-            out += ["--ro-bind", str(p), str(p)]
-    return out + ["--bind", str(work), str(work), "--die-with-parent", "--"]
+def verifier_of(pruner: Path) -> Path | None:
+    """The state's verifier copy next to the pruner, offered to the pruner as a
+    fast screen (env VSL_FAST_VERIFY); final acceptance is always vanilla."""
+    v = pruner.parent / "verifier"
+    return v if (v / "verify").exists() else None
+
+
+def uses_verifier(pruner: Path) -> bool:
+    return any("VSL_FAST_VERIFY" in p.read_text(errors="ignore") for p in pruner.rglob("*")
+               if p.is_file() and "__pycache__" not in p.parts and p.stat().st_size < 2_000_000)
+
+
+def pruner_key(pruner: Path) -> str:
+    """Cache key of a pruner evaluation: the pruner tree, plus the verifier copy if the pruner uses it."""
+    v = verifier_of(pruner)
+    if v is not None and uses_verifier(pruner):
+        from kernel.verifier_eval import tree_hash as vh
+        return f"{tree_hash(pruner)}_{vh(v)[:8]}"
+    return tree_hash(pruner)
+
+
+def sandbox(pruner: Path, work: Path, extra_ro: list[Path] = ()) -> list[str]:
+    return (sbx.base(net=False) + ["--tmpfs", "/tmp"]
+            + sbx.ro(paths.CACHE / "rustup", paths.CACHE / "cargo", paths.TOOLCHAIN, paths.CACHE / "build", pruner,
+                     *extra_ro)
+            + sbx.rw(work) + ["--"])
 
 
 def vanilla_wall(text: str, n: int = 2) -> float | None:
@@ -137,10 +153,19 @@ def eval_task(pruner: Path, phash: str, task_id: str, proof_text: str, out_dir: 
     env.pop("DEEPSEEK_API_KEY", None)
     env.update(PRUNE_WORKERS=str(workers), PRUNE_DEADLINE=str(int(time.time() + deadline_s)),
                TMPDIR=str(work / "tmp"), HOME=str(paths.HOME))
+    extra = []
+    v = verifier_of(pruner)
+    if v is not None:
+        from kernel.verifier_eval import build
+        b = build(v)
+        (work / "vcache").mkdir()
+        env.update(VSL_FAST_VERIFY=str(v / "verify"), VSL_VERUS=str(paths.VERUS), VSL_VERIFIER_BUILD=str(b),
+                   VSL_VERIFIER_CACHE=str(work / "vcache"))
+        extra = [v, b]
     t0 = time.monotonic()
     killed = False
     with (work / "prune.log").open("w") as log:
-        p = subprocess.Popen(sandbox(pruner, work) + [str(pruner / "prune"), str(work / "orig.rs"),
+        p = subprocess.Popen(sandbox(pruner, work, extra) + [str(pruner / "prune"), str(work / "orig.rs"),
                                                      str(work / "proof.rs"), task_id, str(work / "out.rs")],
                              cwd=work, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         try:
@@ -150,7 +175,7 @@ def eval_task(pruner: Path, phash: str, task_id: str, proof_text: str, out_dir: 
             os.killpg(p.pid, 9)
             p.wait()
     prune_wall = time.monotonic() - t0
-    out = (work / "out.rs").read_text() if (work / "out.rs").exists() else None
+    out = sbx.read_regular(work / "out.rs")
     r = {"task_id": task_id, "pruner": phash, "input_sha": ih, "prune_wall_s": round(prune_wall, 1),
          "killed_at_deadline": killed}
     base = smt_cost(proof_text)
@@ -182,6 +207,7 @@ def eval_task(pruner: Path, phash: str, task_id: str, proof_text: str, out_dir: 
     shutil.copy(out_dir / f"{task_id}.rs", cf_.with_suffix(".rs"))
     cf_.write_text(json.dumps(r, indent=1))
     shutil.rmtree(work / "tmp", ignore_errors=True)
+    shutil.rmtree(work / "vcache", ignore_errors=True)
     return r
 
 
@@ -194,7 +220,7 @@ def evaluate(pruner: Path, task_ids: list[str], out_dir: Path, parallel: int = 4
              deadline_s: int = 900, inputs: dict | None = None) -> dict:
     """inputs: optional {task_id: proof text} (default: human proofs)."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    phash = tree_hash(pruner)
+    phash = pruner_key(pruner)
     rows = []
     hb = {}
     for t in task_ids:

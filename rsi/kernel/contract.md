@@ -10,9 +10,17 @@ Everything else is read-only or invisible to you.
   (see the docstring of `superopt/prune`). Scored by the kernel on the L tasks:
   geomean exact rlimit vs the human proof (lower is better), every output re-checked
   with vanilla Verus + `verify_proof` and on SMT seeds 1-2. Free (no DeepSeek).
-- `solver/common/` — what every solver group gets on top of the fixed infrastructure:
-  `SKILL.md`, `tools/` (copied into the solver workspace), `hooks/post_solve`,
-  `config.json` (`{"verifier": "plain" | "daemon"}`).
+  The pruner may use your verifier copy as a fast screen: `$VSL_FAST_VERIFY FILE`.
+- `verifier/` — your own copy of the verifier (`verifier/verify FILE`, drop-in for
+  `verus FILE`; optional `verifier/build OUT` to build a Verus fork once per version).
+  Contract and evaluation: `verifier/README.md` and `kernel/verifier_eval.py`. Free.
+- `solver/common/` — what every solver group gets on top of the fixed infrastructure
+  (`VERUS_BASICS.md`, the sandbox, `tools/run_verus.sh`, `tools/check_proof_only.sh`):
+  `AGENTS.md` (the solver's instructions, also its Codex prompt), `SKILL.md`, `files/`
+  (copied as `skill_files/`), `tools/` (copied into the workspace), `hooks/post_solve`
+  (run after a solved episode, no network; its output counts only if verify_proof accepts it),
+  `config.json` (`{"verifier": "plain" | "accel"}`; `accel` = your verifier copy, used only if
+  a kernel evaluation of exactly that copy found zero false passes).
 - `learning/` — the learning procedure: `learning/learn MAT_DIR OUT_DIR` turns learning
   materials (L-task proofs; in the loop always the minimized ones) into `OUT_DIR/SKILL.md`
   and optional `OUT_DIR/files/**`. It may call `claude -p` (never DeepSeek). For the final
@@ -32,7 +40,7 @@ Everything else is read-only or invisible to you.
   "summary": "one paragraph",
   "changes": [
     {"id": "c1",
-     "object": "pruner|verifier_accel|skill|prompt|tools|hooks|learning_procedure|improver_procedure|improver_brief|improver_tools",
+     "object": "pruner|verifier|skill|prompt|tools|hooks|learning_procedure|improver_procedure|improver_brief|improver_tools",
      "files": ["superopt/lib/x.py"],
      "description": "what changed",
      "motivation": "why, written now; it is archived and never edited later",
@@ -42,7 +50,7 @@ Everything else is read-only or invisible to you.
      "expected_effect": "what you expect the kernel to measure"}
   ],
   "brief_feedback": [{"item": "B3", "verdict": "supports|refutes|unclear", "evidence": "from earlier rounds' results"}],
-  "requested_eval": "superopt | learning | none"
+  "requested_eval": "superopt | verifier | learning | none"
 }
 ```
 
@@ -51,7 +59,13 @@ Every file you change must be listed under some change. Rounds without a valid
 
 ## Evaluation (kernel; you cannot change it)
 
+- The kernel decides what to evaluate from the files you changed: `superopt/` -> superopt;
+  `verifier/` -> verifier (and superopt too if the pruner uses `VSL_FAST_VERIFY`);
+  `solver/` or `learning/` -> learning.
 - superopt: full L evaluation; kept iff the geomean rlimit ratio drops by >= 0.5%.
+- verifier: replay corpus + fresh hidden mutants, vanilla / incumbent / candidate in one
+  time window; kept iff zero false passes, false fails <= 2%, and the geomean latency
+  ratio on the mutants is >= 3% better than the incumbent's on the same files.
 - learning: the kernel runs `learning/learn` on the minimized materials, rejects any output
   that contains lines of evaluation-set proofs, composes `solver/common` + the learned output,
   and runs paired DeepSeek episodes (screen, then confirm; rule in `kernel/learning_eval.py`).
@@ -69,3 +83,5 @@ Every file you change must be listed under some change. Rounds without a valid
 - Proof outputs must not contain `assume`, `admit`, `external_body` or other trust escapes;
   pruner outputs are verified by vanilla Verus and the proof-only check anyway.
 - The solver must never get human proofs; the learning output is leak-checked.
+- No symlinks, FIFOs or other non-regular files anywhere in your working directory or in
+  the learning output: the round is voided and they are deleted unread.

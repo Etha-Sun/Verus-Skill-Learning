@@ -1,0 +1,91 @@
+"""Common bwrap base for every sandbox of the study, and safe readers for files
+that sandboxed code hands back to the host.
+
+Stage-0 review (2026-12-07) found escapes in the earlier per-module sandboxes:
+- /run was visible: `systemd-run --user` through the user's bus socket starts a
+  process outside the sandbox (full host view, network); /run also holds the
+  containerd / docker / screen sockets;
+- no PID namespace: /proc/<host pid>/root of any same-uid process reaches the
+  host filesystem;
+- files written inside a sandbox (candidate.rs, OUT.rs, learned files, ROUND.json)
+  were read on the host with `read_text()`, which follows symlinks to host paths
+  that are hidden inside the sandbox, and blocks on FIFOs.
+The base below hides /run (DNS config re-exposed read-only when network is
+needed), unshares pid/ipc/uts/cgroup, starts a new session, and dies with the
+parent. `read_regular` / `irregular` refuse anything that is not a plain file.
+"""
+from __future__ import annotations
+
+import os
+import stat
+from pathlib import Path
+
+from . import paths
+
+HIDE = ("/home", "/srv/home", "/mnt", "/media", "/root", "/opt/data", "/run", "/var/snap", "/var/lib/lxd",
+        "/var/lib/docker", "/var/lib/containerd")
+DNS = Path("/run/systemd/resolve")
+
+
+def base(*, net: bool, dns: bool = False) -> list[str]:
+    out = ["bwrap", "--ro-bind", "/", "/", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
+           "--unshare-cgroup-try", "--new-session", "--die-with-parent"]
+    if not net:
+        out.append("--unshare-net")
+    hide = set(HIDE) | {str(paths.HOME.parent), str(Path.home().parent)}
+    for h in sorted(hide):
+        if Path(h).exists() and not Path(h).is_symlink():
+            out += ["--tmpfs", h]
+    out += ["--dev", "/dev", "--proc", "/proc"]
+    if net and dns and DNS.exists():
+        out += ["--ro-bind", str(DNS), str(DNS)]
+    return out
+
+
+def ro(*ps: Path) -> list[str]:
+    out = []
+    for p in ps:
+        if p is not None and Path(p).exists():
+            out += ["--ro-bind", str(p), str(p)]
+    return out
+
+
+def rw(*ps: Path) -> list[str]:
+    out = []
+    for p in ps:
+        out += ["--bind", str(p), str(p)]
+    return out
+
+
+def read_regular(p: Path, limit: int = 20_000_000) -> str | None:
+    """Text of p if it is a regular file (no symlink, FIFO, device), else None."""
+    try:
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
+            return None
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            return f.read(limit + 1).decode(errors="replace")
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def irregular(d: Path, skip: tuple[str, ...] = (".git",)) -> list[str]:
+    """Entries under d that are neither regular files nor plain directories (symlinks,
+    FIFOs, sockets, devices). Does not follow symlinks."""
+    bad = []
+    if not d.exists():
+        return bad
+    for root, dirs, files in os.walk(d, followlinks=False):
+        dirs[:] = [x for x in dirs if x not in skip]
+        for n in dirs + files:
+            p = Path(root) / n
+            m = os.lstat(p).st_mode
+            if not (stat.S_ISREG(m) or stat.S_ISDIR(m)):
+                bad.append(str(p.relative_to(d)))
+    return bad

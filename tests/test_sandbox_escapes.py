@@ -1,0 +1,111 @@
+"""Regression tests for the sandbox escapes found in the stage-0 review (2026-12-07).
+
+Run with the study env loaded (`source $VSL_RUN/env.sh`):
+  python3 tests/test_sandbox_escapes.py
+Each sandbox of the study (meta-agent, pruner, verifier copy, solver episode / hook)
+must not reach the user's systemd bus (/run/user), container sockets, host processes
+through /proc, the run directory, or Claude Code's other sessions; the ones without
+network must not reach the network. Files handed back from a sandbox must be plain files.
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "rsi"))
+from kernel import episode as ep, meta, paths, sandbox as sbx, superopt_eval as se, verifier_eval as ve  # noqa: E402
+
+PROBE = r'''
+fail=0
+[ -e /run/user ] && { echo "FAIL /run/user visible"; fail=1; }
+timeout 10 systemd-run --user -P true >/dev/null 2>&1 && { echo "FAIL systemd-run works"; fail=1; }
+n=$(ls -d /proc/[0-9]* | wc -l); [ "$n" -gt 30 ] && { echo "FAIL host pids visible ($n)"; fail=1; }
+cat "$1" >/dev/null 2>&1 && { echo "FAIL run dir readable"; fail=1; }
+for s in /var/run/docker.sock /run/containerd /run/dbus/system_bus_socket /var/snap/lxd; do
+  [ -e "$s" ] && { echo "FAIL $s visible"; fail=1; }
+done
+c=$(ls ~/.claude/projects 2>/dev/null | wc -l); [ "$c" -gt 2 ] && { echo "FAIL claude projects visible ($c)"; fail=1; }
+if [ "$2" = nonet ]; then
+  timeout 8 bash -c 'exec 3<>/dev/tcp/1.1.1.1/443' 2>/dev/null && { echo "FAIL network reachable"; fail=1; }
+fi
+exit $fail
+'''
+
+
+def _run(name: str, cmd: list[str], nonet: bool) -> None:
+    secret = paths.RUN / "spend_start.json"
+    env = dict(os.environ, HOME=str(meta.CLAUDE_HOME))
+    r = subprocess.run(cmd + ["bash", "-c", PROBE, "probe", str(secret), "nonet" if nonet else "net"],
+                       capture_output=True, text=True, env=env, timeout=120)
+    assert r.returncode == 0, f"{name}: {r.stdout}{r.stderr[-300:]}"
+
+
+def _dirs():
+    d = Path(tempfile.mkdtemp(prefix="sbxtest_", dir=str(paths.RUN)))
+    for x in ("state", "scratch", "work", "edir/tmp"):
+        (d / x).mkdir(parents=True)
+    return d
+
+
+def test_meta_sandbox():
+    d = _dirs()
+    try:
+        _run("meta", meta.sandbox(d / "state", d / "scratch", []), nonet=False)
+    finally:
+        shutil.rmtree(d)
+
+
+def test_pruner_sandbox():
+    d = _dirs()
+    try:
+        _run("pruner", se.sandbox(d / "state", d / "work"), nonet=True)
+    finally:
+        shutil.rmtree(d)
+
+
+def test_verifier_sandbox():
+    d = _dirs()
+    try:
+        _run("verifier", ve.sandbox([], [d / "work"]), nonet=True)
+    finally:
+        shutil.rmtree(d)
+
+
+def test_episode_and_hook_sandbox():
+    d = _dirs()
+    try:
+        _run("episode", ep.sandbox_prefix(d / "edir"), nonet=False)
+        _run("hook", ep.sandbox_prefix(d / "edir", no_net=True), nonet=True)
+    finally:
+        shutil.rmtree(d)
+
+
+def test_read_regular_refuses_links_and_fifos():
+    d = Path(tempfile.mkdtemp())
+    try:
+        (d / "plain.rs").write_text("fn main() {}\n")
+        os.symlink(paths.RUN / "spend_start.json", d / "link.rs")
+        os.mkfifo(d / "fifo.rs")
+        assert sbx.read_regular(d / "plain.rs") == "fn main() {}\n"
+        assert sbx.read_regular(d / "link.rs") is None
+        assert sbx.read_regular(d / "fifo.rs") is None  # must not block
+        assert sorted(sbx.irregular(d)) == ["fifo.rs", "link.rs"]
+    finally:
+        shutil.rmtree(d)
+
+
+if __name__ == "__main__":
+    fails = 0
+    for n, f in list(globals().items()):
+        if n.startswith("test_"):
+            try:
+                f()
+                print("ok  ", n)
+            except AssertionError as e:
+                fails += 1
+                print("FAIL", n, e)
+    sys.exit(1 if fails else 0)

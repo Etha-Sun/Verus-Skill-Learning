@@ -1,0 +1,99 @@
+# HANDOFF：证明超优化 + 递归自我改进（2026-12-07 起）
+
+任务说明：`tools/PROMPT_rsi_verus_agent_20261207.md`。代码在分支 `feat/proof-superopt-rsi-20261207`，目录 `rsi/`。
+实验产物放在 RUN = `$VSL_RUN`，即 `verus-skill-runs/proof-superopt-rsi-20261207/`，环境变量见 `RUN/env.sh`。
+
+## 当前阶段
+
+阶段 0（第二轮）：独立审核发现判定可绕过、沙箱可逃逸，基线 v1 已中止作废。沙箱和统计已修好并有回归测试；判定的收紧由一个 subagent 在做。完成后：重跑泄露测试、冒烟，再重跑基线。阶段 1 的框架同步在补（验证器副本对象、G4 定义）。
+
+## 关键决定（附理由）
+
+1. **任务划分（冻结在 `rsi/kernel/splits.json`）**
+   - H（held-out，34 个）：10 个 e2e_heavy_test、fixture 的 test-20，以及 4 个同时属于 fixture 的重任务。
+   - E（解题评测集，30 个）：除 H 之外的全部 e2e 重任务，包括上一轮的 16 个 dev。
+   - L（学习池，24 个）：其余重任务。
+   - 理由如下。
+     - 解题 agent 只在 E 上跑。
+     - 学习材料只来自 L 的人写证明，所以 E 的人写证明不会经由 skill 泄露给解题 agent（kernel 在 n-gram 级别检查）。
+     - 超优化只在 L 上评测。
+     - 程序审计：E 或 L 的 54 个文件里，没有一个包含 H 目标的证明体。阳性对照 49/49 能检出。见 `RUN/audit/leak_audit.json`。
+     - 另查过：L 文件里也不含 E 目标的证明体。
+   - L 中有 4 个 NR mmu rl2 任务的目标函数名在文件里出现多次，无法唯一定位，因此被排除出超优化集。另外还有一部分人写证明拼进任务文件后通不过 verify_proof，也被排除，清单见 `RUN/superopt_cache/human/`。
+2. **人写证明的拼接方式**：把 benchmark 的 verified 文件里的目标函数（加上源文件中不存在的新辅助引理），用原始文本拼进任务文件，然后过 verify_proof。不能直接拿整个 verified 文件，因为它和任务文件在目标之外也有差别，会被 lynette 和 guard 拒绝。也不能去注释，因为 doc 注释在 lynette 眼里是属性。
+3. **基础设施组（G1）**：VERUS_BASICS.md（`rsi/infra/`，只写语法和工作区机制）+ 原 base.md 作为 SKILL.md。所有组都同样提供。
+4. **元 agent 的沙箱**：bwrap，主机只读，所有 home 和数据根目录都隐藏。只能写 state 工作树和本轮 scratch，网页工具禁用；全部 transcript 留存，并扫描网络命令和禁区路径。剩余风险：Bash 理论上能联网（claude 自身要用 API，无法在沙箱里断网）。目前靠扫描 transcript 发现，发现即作废该轮。
+5. **改进器的递归**：改动 improver/（PROCEDURE.md、BRIEF.md、tools/）会生成挑战者版本。接下来 2 轮做 duel：冠军和挑战者从同一 incumbent 并行各跑一次，按下游增益之和决定去留。增益的定义：超优化保留时为 log(gm 比值的下降)，学习保留时为配对多解题率。
+6. **统一沙箱基座（`kernel/sandbox.py`）**：所有沙箱隐藏 `/run`（只读暴露 DNS 配置）、隐藏容器 socket 目录，unshare pid/ipc/uts/cgroup，新会话。从沙箱交回主机的文件一律用 `read_regular` 读（拒绝符号链接、FIFO）。理由：审核实测 `systemd-run --user` 和 `/proc/<pid>/root` 都能逃逸。
+7. **DeepSeek 密钥只在 usage proxy 里**：codex 拿到的是假密钥，proxy 转发时注入真实密钥。理由：codex 沙箱环境里能看到密钥。
+8. **停用 daemon 模式**：它在主机侧按请求路径验证，是泄漏通道。解题 agent 的快速反馈改由元 agent 的验证器副本（`verifier/`）提供，在解题沙箱内运行，只有经内核评测误判通过为零的副本才会被用上。
+9. **验证器副本是第三个可变对象**（`verifier/`，评测见 `kernel/verifier_eval.py`）：
+   - 评测集：重放集（基线 episode 的验证调用快照 + L 人写证明，元 agent 可见）+ 隐藏变异集（每次评测新生成，删 1–3 条单行证明语句，元 agent 不可见，防止记忆判定）。
+   - 同一时间窗口内交错跑原版、incumbent、候选，配对算延迟比。
+   - 保留条件：误判通过为零、误判失败 ≤ 2%、变异集上的几何平均延迟比优于 incumbent 3% 以上。
+   - 剪枝器通过 `VSL_FAST_VERIFY` 拿到它；如果剪枝器用了它，剪枝评测的缓存键包含验证器的哈希。
+10. **解题 agent 的提示可改**：AGENTS.md（同时作为 codex 的 prompt）移到 `solver/common/`，内核里的文本只作缺省。规则由沙箱和判定强制执行，不靠提示。codex 的系统提示没有开放（codex CLI 没有稳定的接口），记为局限。
+11. **第 4 组的定义**按任务说明的"基础设施 + 演化后的链路（剪枝器 + 加速验证器），不学习"：如果冻结的验证器副本不是种子且误判通过为零，G4 用它跑自己的 episode；否则 G4 的 episode 就是 G1 的 episode。之后对每个解出的证明跑冻结的剪枝器（零 LLM 成本）。
+12. **G1 = 冻结 state 的 solver/common**（包括元 agent 对提示、工具、钩子的演化），G2、G3 在它之上加学到的东西。这样 3 对 2、2 对 1、3 对 1 的差别只来自学习。种子配置的基线另记为 G0。
+13. **学习流程在循环里只在精简材料上评测**。这会让学习流程偏向精简材料（"主场优势"），威胁 3 对 2 的公平性。缓解：契约要求 learn 不区别对待两种材料；阶段 3 前请审核 subagent 检查冻结的 learn 有没有针对精简材料的特殊处理。最终报告把这一点写为效度威胁。
+14. **结果复用只在代码版本相同时进行**：result.json 记录 `kernel_hash`；哈希不同的旧结果移到 `stale/` 后重跑。
+15. **Ultracode / Workflow**：发起会话转达过"ultracode 已开启"，但本会话没有收到系统确认，用户本人也没有在这里直接要求。按工具规则，不使用 Workflow 工具，改用 Agent 子代理并行（诊断、审核、复盘）。
+
+## DeepSeek 预算（$100，研究开始时 USD 余额 466.06）
+
+| 用途 | 计划 | 实际 |
+|---|---|---|
+| 阶段 0 冒烟（2 个 episode） | 1 | 0.34 |
+| 基线 v1（中止作废：审核发现 harness 问题） | — | 4.6 |
+| 阶段 0 冒烟（修复后） | 1 | |
+| 阶段 0 基线 G0：E30 × 2 种子 = 60 个 episode | 20 | |
+| 学习循环（筛选 12 个 episode，确认 30 个） | 20（研究总花费到 $41 即停） | |
+| 四组对照：G2、G3 各 60 个，G1 若 common 改变则重跑 | 40 | |
+| 小模型迁移 | 5 | |
+| held-out：10 题 × 3 组 × 1 | 10 | |
+| 余量 | −1（G4 如需单独跑 episode，从学习循环里挪） | |
+
+每笔都记在 `RUN/SPEND_LOG.tsv`。余额更新有延迟，所以花费上限取"余额差"和"token 估算"中的较大者；价格取保守值，在中止的基线上，估算约为余额差的 1.4 倍。
+
+## 关键文件
+
+- `rsi/kernel/`：可信内核（元 agent 不能改）
+  - `episode.py`：沙箱化的单个 episode，判定由 verify_proof 用原版 Verus 给出；
+  - `batch.py`：代理计 token、花费上限、RAM 门槛；
+  - `leak_test.py`：证明解题 agent 看不到人写证明；
+  - `superopt_eval.py`：剪枝器评测，种子 1–2 复核；
+  - `materials.py`：学习材料和泄露检查；
+  - `learning_eval.py`：学习流程运行、配对筛选规则；
+  - `meta.py`：元 agent 调用、退避、transcript 扫描；
+  - `contract.md`：给元 agent 的固定契约。
+- `rsi/loop.py`：薄编排，负责轮次、worktree、保留/回退、duel、记录、断点续跑。
+- `rsi/seed_state/`：可变状态的初始版本，包括 superopt（e4 剪枝器）、solver/common、learning（空）、improver（PROCEDURE、BRIEF）。
+- `rsi/catalog/CLASSIC_CATALOG.md`：经典思想目录，共 50 条，于 2026-12-07 冻结。
+- `tests/test_proof_guard_regressions.py`：guard 回归测试，共 9 个；其中 4 个在旧 guard 上失败，新 guard 上全部通过。
+
+## 阶段 0 结果
+
+- **guard**
+  - 修好了 requires 里 if/else、match 被误当成函数体的问题。
+  - 修好了用字面量里的括号绕过检查的问题，覆盖 char、string、raw string 三种写法，每种都有反例测试。
+  - 在上一轮 dev_v1 的 96 个最终候选上，新旧 guard 有 4 处判定不同：3 个 reconcile 由拒绝变为接受（旧版误判）；map_2m_page r0 由接受变为拒绝（`self.f = Ghost(..)` 这种 exec 赋值，本来就不该接受；该候选本身也没验证通过）。
+- **守护进程**：现在保留警告；客户端被 SIGINT 取消后任务会被取消（日志里有 `cancelled`）；`/tmp` 映射到宿主目录。
+- **事件流**：每个事件带 `_t`；验证调用由 wrapper 记录，并留存文件快照，供以后重放测验证器加速。
+- **apply_patch**：可用，通过 codex 的 arg0 机制。
+- **泄露测试**（`RUN/audit/leak_test.json`）：结果为 pass。
+  - 在沙箱可见的整个文件系统上 grep 177 条人写证明特征行（取自 E、L 和 H_e2e 共 64 题），命中 0 条。
+  - 同样的特征行在宿主上能命中 229 个文件（阳性对照）。
+  - agent 命令无网络。
+  - 探针路径上没有多余可见内容。
+- **冒烟**：2/2 解出。
+  - 第一个 116 s，0.66M 输入 token。
+  - 第二个 577 s：模型时间 549 s，验证只有 19 s，第一次编辑出现在 467 s。
+
+## 审核
+
+见 `rsi/REVIEW_LOG.md`。R1（阶段 0 harness）发现 2 个阻断问题、8 个重要问题，处理见该文件。R2（简报核查）指出数字错误和遗漏，简报已改为 v1。
+
+## 失败过的尝试
+
+- 直接用整个 verified 文件当人写证明：通不过 verify_proof，已改为拼接。
+- 用去注释的模板拼接：doc 注释被 lynette 视为改动，已改用原始文本。

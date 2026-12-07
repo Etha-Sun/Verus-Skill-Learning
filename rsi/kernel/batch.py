@@ -16,6 +16,7 @@ import argparse
 import concurrent.futures as cf
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -60,13 +61,51 @@ def study_spend() -> float | None:
     return None if b is None else round(start - b, 4)
 
 
-def spend_row(purpose: str, model: str, usage: dict, usd: float | str, bal: float | None) -> None:
+# Conservative per-million-token prices for the spend cap (the USD balance lags by minutes,
+# so a cap on the balance alone overshoots). Calibrated against balance differences of large
+# batches; override in RUN/budget.json {"price_usd_per_mtok": {...}}.
+PRICES = {"cached": 0.15, "uncached": 0.90, "output": 3.00}  # aborted baseline v1: estimate x1.4 of balance diff
+
+
+def prices() -> dict:
+    b = paths.RUN / "budget.json"
+    return {**PRICES, **(json.loads(b.read_text()).get("price_usd_per_mtok", {}) if b.exists() else {})}
+
+
+def token_cost(u: dict) -> float:
+    pr = prices()
+    cached = u.get("cached_tokens", 0)
+    return (cached * pr["cached"] + max(0, u.get("input_tokens", 0) - cached) * pr["uncached"]
+            + u.get("output_tokens", 0) * pr["output"]) / 1e6
+
+
+def log_cost_since(log: Path, t0: float) -> float:
+    """Estimated cost of every response recorded in a proxy log after t0 (all tags)."""
+    tot = 0.0
+    if not log.exists():
+        return tot
+    for l in log.read_text().splitlines():
+        try:
+            x = json.loads(l)
+        except ValueError:
+            continue
+        if x.get("t", 0) < t0:
+            continue
+        u = x.get("usage") or {}
+        tot += token_cost({"input_tokens": u.get("input_tokens", 0), "output_tokens": u.get("output_tokens", 0),
+                           "cached_tokens": (u.get("input_tokens_details") or {}).get("cached_tokens", 0)})
+    return tot
+
+
+def spend_row(purpose: str, model: str, usage: dict, usd: float | str, bal: float | None,
+              est: float | str = "-") -> None:
     new = not SPEND_LOG.exists()
     with _lock, SPEND_LOG.open("a") as f:
         if new:
-            f.write("date\tpurpose\tmodel\tinput_tokens\tcached_tokens\toutput_tokens\tusd\tbalance_after\n")
+            f.write("date\tpurpose\tmodel\tinput_tokens\tcached_tokens\toutput_tokens\tusd\tbalance_after"
+                    "\tusd_token_estimate\n")
         f.write(f"{time.strftime('%Y-%m-%dT%H:%M')}\t{purpose}\t{model}\t{usage.get('input_tokens', '-')}\t"
-                f"{usage.get('cached_tokens', '-')}\t{usage.get('output_tokens', '-')}\t{usd}\t{bal}\n")
+                f"{usage.get('cached_tokens', '-')}\t{usage.get('output_tokens', '-')}\t{usd}\t{bal}\t{est}\n")
 
 
 def free_gb() -> float:
@@ -130,16 +169,30 @@ def run_batch(config: Path, task_ids: list[str], reps: list[int], out: Path, *, 
     port = free_port()
     log = out / "usage.jsonl"
     px = subprocess.Popen([sys.executable, str(paths.REPO / "verus-speed/usage_proxy.py"), "--port", str(port),
-                           "--log", str(log)], stdout=(out / "proxy.log").open("a"), stderr=subprocess.STDOUT)
+                           "--log", str(log), "--inject-auth-env", "DEEPSEEK_API_KEY"],
+                          stdout=(out / "proxy.log").open("a"), stderr=subprocess.STDOUT)
     time.sleep(1.0)
     bal0 = balance_usd()
+    sp0 = study_spend()
+    if bal0 is None or sp0 is None:
+        px.terminate()
+        raise RuntimeError("DeepSeek balance unavailable: refusing to start a batch without a spend reference")
+    t_start = time.time()
     stop = threading.Event()
     running = [0]
 
     def one(job):
         t, r = job
-        if (out / f"{t[:100]}__r{r}" / "result.json").exists():
-            return json.loads((out / f"{t[:100]}__r{r}" / "result.json").read_text())
+        edir = out / f"{t[:100]}__r{r}"
+        if (edir / "result.json").exists():
+            res = json.loads((edir / "result.json").read_text())
+            if res.get("kernel_hash") == ep.kernel_hash():
+                res["_reused"] = True
+                return res
+            # produced by different episode/verdict code: keep it aside, run again
+            stale = out / "stale" / f"{edir.name}__{res.get('kernel_hash')}"
+            stale.parent.mkdir(exist_ok=True)
+            shutil.move(str(edir), str(stale))
         while True:
             if stop.is_set():
                 return None
@@ -151,15 +204,16 @@ def run_batch(config: Path, task_ids: list[str], reps: list[int], out: Path, *, 
                 break
             time.sleep(30)
         try:
-            sp = study_spend()
-            if sp is not None and sp >= cap_usd:
+            # cap on the larger of the (lagging) balance difference and the token estimate
+            sp_bal = study_spend()
+            sp = max(sp0 + log_cost_since(log, t_start), sp_bal if sp_bal is not None else 0.0)
+            if sp >= cap_usd:
                 stop.set()
-                print(json.dumps({"stopped": "spend cap", "spend": sp}), flush=True)
+                print(json.dumps({"stopped": "spend cap", "spend_estimate": round(sp, 2)}), flush=True)
                 return None
             res = ep.episode(tasks.task(t), config, r, out, budget=budget, model=model, effort=effort,
                              proxy=f"http://127.0.0.1:{port}")
-            tag = f"{out.name}__{t[:100]}__r{r}"
-            res["proxy_usage"] = proxy_usage(log, tag)
+            res["proxy_usage"] = proxy_usage(log, res["proxy_tag"])
             (out / f"{t[:100]}__r{r}" / "result.json").write_text(json.dumps(res, indent=1))
             return res
         finally:
@@ -179,11 +233,13 @@ def run_batch(config: Path, task_ids: list[str], reps: list[int], out: Path, *, 
         px.terminate()
         bal1 = balance_usd()
         tot = {"input_tokens": 0, "cached_tokens": 0, "output_tokens": 0}
-        for r in results:
+        fresh = [r for r in results if not r.get("_reused")]
+        for r in fresh:
             for k in tot:
                 tot[k] += (r.get("proxy_usage") or {}).get(k, 0)
         usd = round(bal0 - bal1, 2) if (bal0 is not None and bal1 is not None) else "?"
-        spend_row(f"{label} ({len(results)} eps)", model, tot, usd, bal1)
+        spend_row(f"{label} ({len(fresh)} new eps, {len(results) - len(fresh)} reused)", model, tot, usd, bal1,
+                  round(log_cost_since(log, t_start), 2))
     return results
 
 

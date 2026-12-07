@@ -9,8 +9,9 @@ not a rule; replace any step that does not pay off.
 2. Pick where the next gain most likely is. Look at the incumbent numbers in CONTEXT.md:
    per-task superopt ratios (which tasks are far from 1/10, which were killed at the
    deadline, which pruner outputs were rejected), solver episode results and traces
-   (failure classes, where the time went), and the remaining DeepSeek budget. Superopt
-   rounds are free; learning rounds cost money and have a coarse paired test.
+   (failure classes, where the time went), the verifier-copy numbers (latency vs vanilla,
+   false passes / fails), and the remaining DeepSeek budget. Pruner and verifier rounds
+   are free; learning rounds cost money and have a coarse paired test.
 3. Diagnose with evidence before changing anything: profile costs (rlimit per function,
    QI per definition), read the concrete proofs or trajectories involved, and state the
    failure or cost class you are attacking.

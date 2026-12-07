@@ -28,6 +28,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from kernel import batch, learning_eval as le, materials, meta, paths, superopt_eval as se, tasks  # noqa: E402
+from kernel import verifier_eval as ve, sandbox as sbx  # noqa: E402
 
 RUN = paths.RUN
 STATE = RUN / "state"
@@ -37,7 +38,7 @@ SEED = Path(__file__).resolve().parent / "seed_state"
 CONTRACT = Path(__file__).resolve().parent / "kernel/contract.md"
 DUEL_ROUNDS = 2
 SUPEROPT_MIN_GAIN = 0.005
-OBJECT_DIRS = {"superopt": ["superopt"], "learning": ["solver", "learning"]}
+OBJECT_DIRS = {"superopt": ["superopt"], "verifier": ["verifier"], "learning": ["solver", "learning"]}
 LOCK = threading.Lock()
 
 
@@ -91,7 +92,7 @@ def save_ls(s: dict) -> None:
 
 def incumbent_superopt() -> dict:
     """Kernel evaluation of the incumbent pruner (cached by pruner hash)."""
-    h = se.tree_hash(STATE / "superopt")
+    h = se.pruner_key(STATE / "superopt")
     out = RUN / "superopt" / f"eval_{h}"
     if (out / "summary.json").exists():
         return jload(out / "summary.json")
@@ -100,6 +101,16 @@ def incumbent_superopt() -> dict:
 
 def incumbent_learning() -> dict:
     return jload(RUN / "learning_incumbent.json", {})
+
+
+def incumbent_verifier() -> dict:
+    """Score of the incumbent verifier copy (geomean latency ratio vs vanilla on fresh
+    mutants); the seed copy is vanilla itself, score 1.0 by definition."""
+    inc = jload(RUN / "verifier_incumbent.json")
+    h = ve.tree_hash(STATE / "verifier")
+    if inc and inc.get("hash") == h:
+        return inc
+    return {"hash": h, "score": 1.0, "note": "seed (vanilla passthrough) or not yet evaluated"}
 
 
 # ---------------------------------------------------------------- context
@@ -124,6 +135,8 @@ def context(r: int, arm: str, duel: bool) -> str:
              f"geomean rlimit ratio vs human {sup.get('geomean_ratio')}, size ratio {sup.get('geomean_size_ratio')}, "
              f"accepted {sup.get('n_accepted')}/{sup.get('n_tasks')}, failures {sup.get('n_failures')}, "
              f"killed at deadline {sup.get('n_killed')}; details: {RUN}/superopt/eval_{sup.get('pruner')}/summary.json",
+             "", "## Incumbent verifier copy (kernel evaluation, latency vs vanilla)",
+             json.dumps(incumbent_verifier(), indent=1)[:1500],
              "", "## Incumbent solver config (learning loop)", json.dumps(li, indent=1)[:3000], "",
              "## Budget",
              f"DeepSeek spent so far in this study: {spend} USD of 100. Learning-loop evaluations are capped by "
@@ -132,6 +145,7 @@ def context(r: int, arm: str, duel: bool) -> str:
              "## Data you can read (read-only)",
              f"- solver episodes (traces, results): {RUN}/episodes/  (baseline: {jload(RUN / 'baseline.json', {}).get('dir')})",
              f"- superopt evaluations and outputs: {RUN}/superopt/, cache {RUN}/superopt_cache/ (human proofs of L: superopt_cache/human/*.rs)",
+             f"- verifier-copy evaluations: {RUN}/verifier/ (replay corpus list, eval_*/summary.json, rows.jsonl); builds: {RUN}/verifier_build/",
              f"- learning materials: {RUN}/materials/",
              f"- previous rounds (records, ROUND.json, transcripts): {RUN}/rounds/",
              f"- reference notes: {RUN}/meta_ro/ref/ ; code (read-only): {paths.REPO}/verus-speed, {paths.REPO}/scripts/proof_time, {paths.REPO}/rsi",
@@ -166,6 +180,7 @@ def run_arm(r: int, arm: str, improver_dir: Path, duel: bool) -> dict:
                   f"\n\n---\n\nRound context: read {ad / 'CONTEXT.md'} first. Your brief: improver/BRIEF.md. "
                   f"Scratch space: {scratch}. Write ROUND.json when done.")
         ro = [RUN / "episodes", RUN / "superopt", RUN / "superopt_cache", RUN / "materials", RUN / "configs",
+              RUN / "verifier", RUN / "verifier_build", ve.SRC, ve.SRC_FAST,
               RUN / "meta_ro", RUN / "BRIEF_LOG.md", paths.REPO / "verus-speed", paths.REPO / "scripts/proof_time",
               paths.REPO / "rsi", ad / "CONTEXT.md"] + [d for d in ROUNDS.glob("r*") if d.name != f"r{r:03d}"]
         res = meta.call(prompt, wt, scratch, [p for p in ro if p.exists()], ad / "meta")
@@ -175,11 +190,21 @@ def run_arm(r: int, arm: str, improver_dir: Path, duel: bool) -> dict:
     if rec.get("phase") == "meta_done":
         flags = meta.scan_transcript(rec["meta"].get("transcript"))
         rec["flags"] = flags
+        bad = sbx.irregular(wt)
         rj = wt / "ROUND.json"
-        proposal = jload(rj) if rj.exists() else None
-        if rj.exists():
-            shutil.copy(rj, ad / "ROUND.json")
-            rj.unlink()
+        if bad:  # symlinks / FIFOs could make the host read hidden files; nothing is read, the round is void
+            for b in bad:
+                (wt / b).unlink(missing_ok=True)
+            proposal = None
+        else:
+            txt = sbx.read_regular(rj)
+            try:
+                proposal = json.loads(txt) if txt else None
+            except ValueError:
+                proposal = None
+            if txt is not None:
+                (ad / "ROUND.json").write_text(txt)
+        rj.unlink(missing_ok=True)
         git("add", "-A", cwd=wt)
         git("commit", "-q", "--allow-empty", "-m", f"r{r} {arm}: candidate", cwd=wt)
         changed = [l for l in git("diff", "--name-only", base, "HEAD", cwd=wt).splitlines() if l]
@@ -194,8 +219,10 @@ def run_arm(r: int, arm: str, improver_dir: Path, duel: bool) -> dict:
         rec["summary"] = (proposal or {}).get("summary")
         rec["requested_eval"] = (proposal or {}).get("requested_eval")
         problems = []
+        if bad:
+            problems.append(f"non-regular files in the state (removed): {bad[:5]}")
         if proposal is None:
-            problems.append("no ROUND.json")
+            problems.append("no valid ROUND.json")
         else:
             listed = {f for c in proposal.get("changes", []) for f in c.get("files", [])}
             unlisted = [f for f in changed if f not in listed and not f.startswith("notes/")
@@ -218,7 +245,9 @@ def run_arm(r: int, arm: str, improver_dir: Path, duel: bool) -> dict:
         if rec["problems"]:
             rec["decision"] = "void: " + "; ".join(rec["problems"])
         else:
-            if "superopt" in touched:
+            if "verifier" in touched:
+                ev["verifier"] = eval_verifier(wt, ad)
+            if "superopt" in touched or ("verifier" in touched and se.uses_verifier(wt / "superopt")):
                 ev["superopt"] = eval_superopt(wt, ad)
             if "learning" in touched:
                 ev["learning"] = eval_learning(wt, ad, r, arm)
@@ -233,7 +262,7 @@ def run_arm(r: int, arm: str, improver_dir: Path, duel: bool) -> dict:
 
 def eval_superopt(wt: Path, ad: Path) -> dict:
     inc = incumbent_superopt()
-    h = se.tree_hash(wt / "superopt")
+    h = se.pruner_key(wt / "superopt")
     out = RUN / "superopt" / f"eval_{h}"
     summ = jload(out / "summary.json") or se.evaluate(wt / "superopt", tasks.splits()["L"], out, parallel=3, workers=6)
     g_inc, g_c = inc.get("geomean_ratio"), summ.get("geomean_ratio")
@@ -241,6 +270,21 @@ def eval_superopt(wt: Path, ad: Path) -> dict:
     return {"keep": keep, "incumbent_gm": g_inc, "candidate_gm": g_c, "eval_dir": str(out),
             "gain": round(math.log(g_inc / g_c), 5) if (g_inc and g_c) else 0.0,
             "candidate_size_gm": summ.get("geomean_size_ratio"), "n_failures": summ.get("n_failures")}
+
+
+def eval_verifier(wt: Path, ad: Path) -> dict:
+    inc = incumbent_verifier()
+    out = RUN / "verifier" / f"eval_{ve.tree_hash(wt / 'verifier')}_{int(time.time())}"
+    summ = ve.evaluate(wt / "verifier", STATE / "verifier", out)
+    c = summ["arms"]["candidate"]
+    res = {"keep": summ["keep"], "gain": summ["gain"], "eval_dir": str(out), "candidate_score": c["score_mutants_gm"],
+           "incumbent_score_same_files": (summ["arms"].get("incumbent") or {}).get("score_mutants_gm", 1.0),
+           "false_pass": c["false_pass"], "false_fail": c["false_fail"], "n_files": summ["n_files"]}
+    if summ["keep"]:
+        jdump(RUN / "verifier_incumbent.json", {"hash": ve.tree_hash(wt / "verifier"), "score": c["score_mutants_gm"],
+                                                 "eval_dir": str(out), "false_pass": 0,
+                                                 "false_fail": c["false_fail"]})
+    return res
 
 
 def build_min_materials() -> tuple[Path, Path]:
@@ -308,12 +352,12 @@ def merge(rec: dict) -> list[str]:
             for d in OBJECT_DIRS[k]:
                 shutil.rmtree(STATE / d, ignore_errors=True)
                 if (wt / d).exists():
-                    shutil.copytree(wt / d, STATE / d)
+                    shutil.copytree(wt / d, STATE / d, symlinks=True)
                 merged.append(d)
     notes = wt / "notes/NOTES.md"
-    if notes.exists():
+    new = sbx.read_regular(notes)
+    if new is not None:
         base = git("show", f"{rec['base']}:notes/NOTES.md", check=False)
-        new = notes.read_text()
         add = new[len(base):] if new.startswith(base) else new
         if add.strip():
             with (STATE / "notes/NOTES.md").open("a") as f:
@@ -388,6 +432,10 @@ def one_round() -> None:
                           "meta_tries": (rec.get("meta") or {}).get("tries"),
                           "meta_usage": (rec.get("meta") or {}).get("usage")} for rec in recs],
               "incumbent_superopt_gm": incumbent_superopt().get("geomean_ratio"),
+              "incumbent_verifier_score": incumbent_verifier().get("score"),
+              "incumbent_learning": {k: (incumbent_learning().get("eval") or {}).get(k)
+                                     for k in ("cand_solved", "pairs", "median_token_ratio_both")}
+                                    | {"config": incumbent_learning().get("config")},
               "study_spend_usd": batch.study_spend()}
     jdump(rd / "record.json", record)
     save_ls(s)
@@ -396,17 +444,62 @@ def one_round() -> None:
             git("worktree", "remove", "--force", str(ROUNDS / f"r{r:03d}" / rec["arm"] / "state"), check=False)
     with (RUN / "rounds.jsonl").open("a") as f:
         f.write(json.dumps({k: record[k] for k in ("round", "duel", "wall_s", "incumbent_superopt_gm",
+                                                    "incumbent_verifier_score", "incumbent_learning",
                                                     "study_spend_usd")}
                            | {"arms": [{k: a[k] for k in ("arm", "improver", "decision", "gain")}
                                        for a in record["arms"]]}) + "\n")
 
 
+def brief_update(text: str, source: str) -> None:
+    """External information injection (outer engineer): logged with the round after
+    which it takes effect, appended to BRIEF.md of the champion, the challenger and main."""
+    s = ls()
+    r = s["round"]
+    entry = (f"\n\n## 外部补充（{time.strftime('%Y-%m-%d %H:%M')}，第 {r} 轮之后生效，来源：{source}）\n\n"
+             f"{text.strip()}\n")
+    with (RUN / "BRIEF_LOG.md").open("a") as f:
+        f.write(entry)
+    targets = {STATE / "improver/BRIEF.md", IMPROVERS / s["champion"] / "BRIEF.md"}
+    if s.get("challenger"):
+        targets.add(IMPROVERS / s["challenger"] / "BRIEF.md")
+    for t in targets:
+        with t.open("a") as f:
+            f.write(entry)
+    git("add", "-A")
+    git("commit", "-q", "-m", f"external brief update after round {r}")
+    s.setdefault("brief_injections", []).append({"after_round": r, "source": source, "t": time.time()})
+    save_ls(s)
+
+
+def select_screen() -> None:
+    """Fixed screening subset of E: 12 tasks, random, stratified by project (seed 20261207);
+    chosen without looking at any outcome so that the incumbent's results do not bias it."""
+    import random
+    E = tasks.splits()["E"]
+    rnd = random.Random(20261207)
+    quota = {"OS": 6, "AC": 4, "NR": 2}
+    screen = []
+    for proj, k in quota.items():
+        pool = sorted(t for t in E if t.startswith(proj + "__"))
+        screen += rnd.sample(pool, k)
+    jdump(RUN / "screen.json", {"screen": screen, "rule": "random stratified 6 OS / 4 AC / 2 NR, seed 20261207"})
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["init", "run", "status"])
+    ap.add_argument("cmd", choices=["init", "run", "status", "brief", "screen", "corpus"])
     ap.add_argument("--rounds", type=int, default=10 ** 6)
+    ap.add_argument("--text")
+    ap.add_argument("--source", default="outer engineer")
     a = ap.parse_args()
-    if a.cmd == "init":
+    if a.cmd == "brief":
+        brief_update(Path(a.text).read_text() if a.text and Path(a.text).exists() else a.text, a.source)
+    elif a.cmd == "screen":
+        select_screen()
+    elif a.cmd == "corpus":
+        # verifier replay corpus from the baseline episodes (fixed once)
+        print(len(ve.replay_corpus([Path(jload(RUN / "baseline.json")["dir"])])), "files")
+    elif a.cmd == "init":
         init()
     elif a.cmd == "status":
         print(json.dumps(ls(), indent=1))

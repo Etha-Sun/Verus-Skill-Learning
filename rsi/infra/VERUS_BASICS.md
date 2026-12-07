@@ -28,7 +28,6 @@ is rejected. Update ghost state inside a proof block instead:
 ```rust
 proof { self.g@ = v; }                      // field of type Ghost<T>
 proof { self.s@ = self.s@.push(x); }
-proof { self.t.borrow_mut().tracked_insert(k, perm); }   // Tracked<...> fields
 ```
 
 ## Syntax that often goes wrong
@@ -43,8 +42,6 @@ proof { self.t.borrow_mut().tracked_insert(k, perm); }   // Tracked<...> fields
 - A field of type `spec_fn(..)` is called with parentheses around the field:
   `(obj.f)(args)`.
 - `Tracked<T>` value in proof code: `let tracked y = x.get();`.
-- Macros such as `invariant_n!(...)` and `combine_spec_entails_always_n!(...)` do not
-  accept a trailing comma after the last argument.
 - `note: recommendation not met` is a hint (a spec precondition such as an index
   bound is not known), not an error. Only `error:` lines and the final
   `verification results:: N verified, M errors` decide.
@@ -60,8 +57,5 @@ proof { self.t.borrow_mut().tracked_insert(k, perm); }   // Tracked<...> fields
   function; `hide(f);` does the opposite.
 - A `broadcast proof fn` is used automatically only where it is enabled with
   `broadcast use lemma_name;` (or a `broadcast group`), e.g. at the start of a proof
-  body. Types often provide `broadcast use Type::reveal_xxx;` style helpers.
-- The file usually already contains the lemmas you need. To find candidates for a
-  failing assertion about `foo`, search the file for `ensures` clauses that mention
-  `foo`, e.g. `grep -n "foo" candidate.rs | grep -v "^.*//"` and look for lines
-  inside `ensures` clauses of `proof fn`s.
+  body. A broadcast lemma declared inside an `impl` is named with its type path:
+  `broadcast use Type::lemma_name;`.

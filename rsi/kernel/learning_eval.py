@@ -31,6 +31,7 @@ import time
 from pathlib import Path
 
 from . import batch, materials, meta, paths, tasks
+from . import sandbox as sbx
 
 
 def tree_hash(*dirs: Path) -> str:
@@ -63,20 +64,32 @@ def run_learn(learning: Path, mat: Path, out: Path, scratch: Path, timeout_s: in
         rc = p.returncode
     except subprocess.TimeoutExpired:
         rc = -9
-    return {"rc": rc, "wall_s": round(time.monotonic() - t0, 1), "has_skill": (out / "SKILL.md").exists()}
+    bad = sbx.irregular(out)
+    if bad:  # links / FIFOs written inside the sandbox could point at hidden host files
+        shutil.rmtree(out)
+        out.mkdir()
+    return {"rc": rc, "wall_s": round(time.monotonic() - t0, 1), "has_skill": (out / "SKILL.md").exists(),
+            "irregular_removed": bad[:10]}
 
 
 def compose(state: Path, learned: Path | None, dest: Path) -> Path:
     if dest.exists():
         shutil.rmtree(dest)
     common = state / "solver/common"
-    shutil.copytree(common, dest)
+    for d in (common, learned, state / "verifier"):
+        if d is not None and sbx.irregular(d):
+            raise PermissionError(f"non-regular files (symlinks, FIFOs) in {d}: {sbx.irregular(d)[:5]}")
+    shutil.copytree(common, dest, symlinks=True)
     skill = (common / "SKILL.md").read_text() if (common / "SKILL.md").exists() else ""
     if learned is not None and (learned / "SKILL.md").exists() and (learned / "SKILL.md").read_text().strip():
         skill = skill.rstrip() + "\n\n" + (learned / "SKILL.md").read_text()
     (dest / "SKILL.md").write_text(skill or "(no skill)\n")
     if learned is not None and (learned / "files").is_dir():
         shutil.copytree(learned / "files", dest / "files", dirs_exist_ok=True)
+    cfgf = dest / "config.json"
+    if cfgf.exists() and json.loads(cfgf.read_text()).get("verifier") == "accel" and (state / "verifier").is_dir():
+        shutil.copytree(state / "verifier", dest / "verifier",
+                        ignore=shutil.ignore_patterns("__pycache__"))
     return dest
 
 
