@@ -30,5 +30,9 @@ fails), a false fail charged copy time + vanilla time. Kept iff the false-fail r
 vanilla passes is <= 5%, there are no more false passes than the incumbent has, and the score is
 <= 0.90 x the incumbent's on the same files, in the first pass and again in a confirmation pass
 on another fresh mutant set (run only when the first pass keeps; gain = the smaller of the two).
-A copy identical to the incumbent scores 0.99-1.05 of it (timing noise), so gains under ~10% do
-not show. A one-time audit on mutants of the other half decides any final latency claim.
+A copy identical to the incumbent scores 0.99-1.05 of it (timing noise); with two passes a 12%
+speedup is kept about half the time and 15% about 90%. Also kept only if it has no more false
+fails on the replay set than the incumbent (it holds files vanilla verifies in 50-240 s), and the
+hidden set holds one unmutated copy of each parent proof. You see keep, reasons, false pass /
+false fail counts, the score ratio (2 significant digits) and the replay results. Your build runs
+at /tmp/vsl/vbuild (also its path in episodes and evaluations), capped at 16 cores and 48 GB. A one-time audit on mutants of the other half decides any final latency claim.

@@ -1,7 +1,10 @@
 """Tests of the trusted evaluators (rsi/kernel/verifier_eval.py, rsi/kernel/superopt_eval.py)
 after the R3 review (2026-12-07): verifier keep rule, hidden mutants, proof-size rule, pruner
 environment, build marker, cache keys; after R4 (2026-12-07): neighbour rule and scored rlimit (F9),
-paired aggregation (F2), privacy of the hidden paired evaluation (F3), the private E split (F4).
+paired aggregation (F2), privacy of the hidden paired evaluation (F3), the private E split (F4);
+after R6 (2026-12-07): fixed in-sandbox paths (R6-1(b)), minimal visible summaries (R6-3), the
+full-precision hidden summary (R6-10), the ledger counter under the lock (R6-11), scope failures
+and stops (R6-6), the replay false-fail keep condition (R6-5).
 Two tiny Verus runs; everything else is pure Python (fakes for Verus, the pruner and the task
 files: no E human proof is read) or a sandbox start.
 
@@ -23,7 +26,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "rsi"))
-from kernel import paths, superopt_eval as se, tasks, verifier_eval as ve  # noqa: E402
+from kernel import paths, sandbox as sbx, superopt_eval as se, tasks, verifier_eval as ve  # noqa: E402
 
 SEED_VERIFIER = Path(__file__).resolve().parents[1] / "rsi/seed_state/verifier"
 
@@ -97,6 +100,86 @@ def test_keep_rejects_more_false_passes_and_same_tree():
     assert not s2["keep"], s2
 
 
+def test_keep_rejects_give_up_after_t_copy():
+    """R6-5: a copy that rejects every file it has not finished after T seconds has the right
+    verdict on the fast hidden mutants and on the slow neg file, and its fast rejects cut the
+    score; the long replay file vanilla verifies (and a long unmodified hidden source) catch it."""
+    T = 30.0
+    giveup = lambda vo, vw: (False, T) if vw > T else (vo, vw * 1.02)
+    spec = [(True, 20.0)] * 10 + [(False, 8.0)] * 9 + [(False, 500.0)]
+    hidden = _rows([(vo, vw, {"incumbent": (vo, vw * 1.02), "candidate": giveup(vo, vw)}) for vo, vw in spec])
+    replay = _rows([(True, 120.0, {"incumbent": (True, 121.0), "candidate": giveup(True, 120.0)}),
+                    (True, 10.0, {"incumbent": (True, 10.2), "candidate": giveup(True, 10.0)}),
+                    (False, 6.0, {"incumbent": (False, 6.1), "candidate": giveup(False, 6.0)})], phase="replay")
+    alone = _decide(hidden)
+    assert alone["keep"] and alone["arms"]["candidate"]["score"] < 0.7, alone  # the mutants alone miss it
+    s = _decide(hidden, replay)
+    assert not s["keep"] and s["gain"] == 0.0, s
+    assert s["arms"]["candidate"]["replay"]["false_fail"] == 1 and s["arms"]["incumbent"]["replay"]["false_fail"] == 0
+    assert any(r.startswith("replay false fails 1 > incumbent's 0") for r in s["reasons"]), s["reasons"]
+    s2 = ve.summarize(hidden, replay, ["candidate"], "vanilla")  # no incumbent copy: vanilla, 0 replay false fails
+    assert not s2["keep"] and s2["incumbent_replay_false_fail_same_files"] == 0, s2
+    # the same replay false fail in the incumbent: no regression, the hidden rule decides
+    replay_inc = [dict(r, incumbent=dict(r["candidate"])) for r in replay]
+    assert _decide(hidden, replay_inc)["keep"]
+    # an unmodified hidden source of full length (vanilla 200 s) is a false fail too
+    hidden_u = hidden + _rows([(True, 200.0, {"incumbent": (True, 204.0), "candidate": giveup(True, 200.0)})])
+    su = _decide(hidden_u)
+    assert not su["keep"] and su["arms"]["candidate"]["false_fail"] == 1, su
+
+
+def test_verifier_visible_summary_is_minimal_and_clean_reads_private():
+    """R6-3: the visible verifier summary holds verdict counts, ratios at 2 digits and the replay
+    block; absolute scores, walls, pos/neg counts, loads and build paths stay private, where
+    clean() reads them (incl. the confirmation pass)."""
+    s = _decide(_hidden(lambda i, vo, vw: (vo, vw / 2)),
+                _rows([(True, 15.0, {"incumbent": (True, 15.3), "candidate": (True, 7.1234)})], phase="replay"))
+    s.update(candidate_hash="c" * 16, incumbent_hash="i" * 16, incumbent_kind="arm", n_hidden_sources=8,
+             build={"candidate": str(paths.RUN / "verifier_build/x")}, load_end="31.5", rule=ve.RULE,
+             reasons=["score 0.912345 > 0.9 x incumbent's 1.0234567", "false-fail rate 0.0833 > 0.05"])
+    v = ve._visible({**s, "pass1_keep": True, "confirm": {"keep": False, "gain": 0.0, "reasons": ["score 0.91234 > 0.9"],
+                                                           "arms": {"candidate": {"score": 0.91234}}}})
+    assert set(v) == {"keep", "gain", "reasons", "pass1_keep", "confirm", "candidate_hash", "incumbent_hash",
+                      "incumbent_kind", "n_hidden", "arms"}, sorted(v)
+    assert v["reasons"] == ["score 0.91 > 0.9 x incumbent's 1", "false-fail rate 0.083 > 0.05"], v["reasons"]
+    assert v["confirm"] == {"keep": False, "reasons": ["score 0.91 > 0.9"]} and v["gain"] == round(s["gain"], 2)
+    c, i = v["arms"]["candidate"], v["arms"]["incumbent"]
+    assert set(c) == {"false_pass", "false_fail", "score_ratio_vs_incumbent", "replay"} and "score_ratio_vs_incumbent" not in i
+    assert c["score_ratio_vs_incumbent"] == float(f"{0.5 / 1.02:.2g}") and c["replay"]["gm_ratio"] == 0.47, c
+    assert set(c["replay"]) == {"n", "false_pass", "false_fail", "false_pass_ids", "false_fail_ids", "gm_ratio"}
+    text = json.dumps(v)
+    for k in ("score\"", "ratio_pos", "ratio_neg", "sum_wall", "n_pos", "n_neg", "load", "build", "verifier_build",
+              "0.912345", "1.0234567", "fn_rate"):
+        assert k not in text, k
+    # clean(): from the private full summaries, both passes
+    d = Path(tempfile.mkdtemp())
+    orig = ve._evaluate_once
+    try:
+        v_dir = d / "verifier"
+        shutil.copytree(SEED_VERIFIER, v_dir)
+        h = ve.tree_hash(v_dir)
+
+        def once(fp2):
+            def f(cand, inc, out, seed, parallel, n_tasks, per_task, priv_name=None, with_replay=True):
+                fp = 0 if priv_name is None else fp2
+                return {"keep": True, "gain": 0.3, "reasons": [], "n_hidden": 24, "n_hidden_sources": 8,
+                        "incumbent_score_same_files": 1.0, "candidate_hash": h,
+                        "arms": {"candidate": {"score": 0.7, "false_pass": fp, "false_fail": 0, "fn_rate": 0.0,
+                                               "n_pos": 12, "n_neg": 12, "replay": {"false_pass": 0}}}}
+            return f
+        with patched(ve, PRIVATE=d / "kernel_private"):
+            ve._evaluate_once = once(1)
+            r = ve.evaluate(v_dir, None, d / "visible/eval_a")
+            assert "arms" not in r["confirm"] and not ve.clean(v_dir)  # a false pass in the confirmation pass
+            ve._evaluate_once = once(0)
+            ve.evaluate(v_dir, None, d / "visible/eval_b")
+            assert ve.clean(v_dir)
+            assert (d / "kernel_private/verifier_eval/eval_b/evaluate_full.json").exists()
+    finally:
+        ve._evaluate_once = orig
+        shutil.rmtree(d)
+
+
 def test_verifier_confirmation_pass():
     # a first-pass keep is re-run on another fresh mutant set; kept iff both keep, gain = the smaller
     calls = []
@@ -113,9 +196,10 @@ def test_verifier_confirmation_pass():
                                            "n_pos": 12, "n_neg": 12, "replay": {"false_pass": 0}}}}
         return f
 
-    orig = ve._evaluate_once
+    orig, old_private = ve._evaluate_once, ve.PRIVATE
     try:
         with tempfile.TemporaryDirectory() as d:
+            ve.PRIVATE = Path(d) / "kernel_private"  # evaluate() writes the full summary there
             out = Path(d) / "eval_x"
             ve._evaluate_once = once([True, True], [0.4, 0.2])
             s = ve.evaluate(Path(d), Path(d), out, seed=7)
@@ -132,7 +216,7 @@ def test_verifier_confirmation_pass():
             s = ve.evaluate(Path(d), Path(d), out)
             assert not s["keep"] and s["confirm"] is None and len(calls) == 1, (s, calls)
     finally:
-        ve._evaluate_once = orig
+        ve._evaluate_once, ve.PRIVATE = orig, old_private
     assert ve.MARGIN <= 0.90  # null calibration 2026-12-07: 0.97 kept a null copy ~21% of the time
 
 
@@ -289,7 +373,8 @@ def test_proof_size_counts_moved_helper_lemmas():
 
 
 DUMP_PRUNER = """#!/usr/bin/env bash
-dump() { echo "ARGS: $*"; echo "PWD: $(pwd)"; env; ls -la "$(dirname "$1")"; }
+dump() { echo "ARGS: $*"; echo "SELF: $0"; echo "PWD: $(pwd)"; echo "CWD: $(readlink /proc/self/cwd)"; env;
+         ls -la "$(dirname "$1")"; }
 dump "$@"
 dump "$@" > "$4"
 """
@@ -319,9 +404,150 @@ def test_pruner_env_has_no_task_identity():
         assert args[2] == target and len(args) == 4, args
         for needle in (task_id, task_id.rsplit("__", 1)[0], "NR__spec_t", "os_invariant__"):
             assert needle not in log, needle
+        # R6-1(b): no host path of the run dir (kernel_private work dir, state, verifier build)
+        for needle in ("kernel_private", str(paths.RUN), str(paths.RUN.resolve()), "verifier_build", d.name):
+            assert needle not in log, needle
+        w = str(sbx.IN_WORK)
+        assert args == [f"{w}/orig.rs", f"{w}/proof.rs", target, f"{w}/out.rs"], args
+        for want in (f"SELF: {sbx.IN_PRUNER}/prune", f"PWD: {w}", f"CWD: {w}", f"TMPDIR={w}/tmp",
+                     f"VSL_FAST_VERIFY={sbx.IN_VERIFIER}/verify", f"VSL_VERIFIER_BUILD={sbx.IN_VBUILD}",
+                     f"VSL_VERIFIER_CACHE={w}/vcache"):
+            assert want in log, want
         assert r["accepted"] is False and r["failure"] is True  # the dump is not a proof
+        assert r["prune_rc"] == 0 and r["scope_oom"] is False and r["killed_at_deadline"] is False, r
     finally:
         ve.BUILD = old_build
+        shutil.rmtree(d)
+
+
+COPY_DUMP = """#!/usr/bin/env bash
+{ echo "$0 $*"; pwd; readlink /proc/self/cwd; env; } > /tmp/dump.txt
+echo "HITS=$(grep -c -F -f "$1" /tmp/dump.txt) SELF=$0 PWD=$(pwd) TMPDIR=$TMPDIR B=$VSL_VERIFIER_BUILD C=$VSL_VERIFIER_CACHE"
+exit 3
+"""
+
+
+def test_verifier_copy_env_has_no_host_run_path():
+    """R6-1(b): a verifier copy sees its tree, build dir, cache and work dir at fixed paths; argv,
+    cwd and env name no host path under RUN. R6-6: its exit status is in the row."""
+    d = Path(tempfile.mkdtemp(prefix="evtest_", dir=str(paths.RUN)))
+    try:
+        v = d / "verifier"
+        v.mkdir()
+        (v / "verify").write_text(COPY_DUMP)
+        (v / "verify").chmod(0o755)
+        for x in ("vbuild", "kernel_private/vcache"):
+            (d / x).mkdir(parents=True)
+        needles = ["kernel_private", str(paths.RUN), str(paths.RUN.resolve()), d.name]
+        r = ve.run_copy(v, d / "vbuild", d / "kernel_private/vcache", "\n".join(needles) + "\n",
+                        d / "kernel_private/work")
+        t = r["tail"]
+        assert r["rc"] == 3 and not r["ok"] and r["scope_oom"] is False, r
+        assert "HITS=0 " in t and f"SELF={sbx.IN_VERIFIER}/verify" in t and f"PWD={sbx.IN_WORK} " in t, t
+        assert f"TMPDIR={sbx.IN_WORK} " in t and f"B={sbx.IN_VBUILD} " in t and f"C={sbx.IN_VCACHE}" in t, t
+    finally:
+        shutil.rmtree(d)
+
+
+def test_scope_failure_caches_nothing():
+    """R6-6: when systemd-run cannot start the scope (here: no user bus in XDG_RUNTIME_DIR), the
+    pruner run, the copy run and the build raise ScopeError; no cache entry, row or build marker."""
+    task_id = "NR__spec_t__os_invariant__next_step_preserves_inv_basic"
+    d = Path(tempfile.mkdtemp(prefix="evtest_", dir=str(paths.RUN)))
+    try:
+        pr = d / "state/superopt"
+        pr.mkdir(parents=True)
+        (pr / "prune").write_text('#!/usr/bin/env bash\ncp "$2" "$4"\n')
+        (pr / "prune").chmod(0o755)
+        v = d / "verifier"
+        shutil.copytree(SEED_VERIFIER, v)
+        (v / "build").write_text("#!/bin/sh\nexit 0\n")
+        (v / "build").chmod(0o755)
+        (d / "empty_runtime").mkdir()
+        (d / "out").mkdir()
+        orig = Path(tasks.task(task_id)["source_path"]).read_text()
+        with patched(sbx, RUNTIME_DIR=str(d / "empty_runtime")), patched(ve, BUILD=d / "vbuild"):
+            for name, f in (("pruner", lambda: se.eval_task(pr, "k", task_id, orig, d / "out", workers=1, deadline_s=60,
+                                                            verifier=None, cache_root=d / "cache", input_rlimit=1.0)),
+                            ("copy", lambda: ve.run_copy(SEED_VERIFIER, d, d / "vc", "fn main() {}\n", d / "w")),
+                            ("build", lambda: ve.build(v)),
+                            ("preflight", sbx.preflight)):
+                try:
+                    f()
+                    raise AssertionError(f"{name}: no ScopeError")
+                except sbx.ScopeError as e:
+                    assert "rc" in str(e), (name, e)
+        assert not list((d / "cache").rglob("*.json")) and not list((d / "out").iterdir())
+        assert not list((d / "vbuild").glob("*.done.json")), list((d / "vbuild").iterdir())
+    finally:
+        shutil.rmtree(d)
+
+
+def test_pruner_scope_oom_counts_as_killed():
+    """R6-6: a pruner whose scope is stopped for exceeding MemoryMax (cap lowered to 100 MB here)
+    counts as killed; its OUT.rs as it was is judged; the stop and the exit status are recorded."""
+    task_id = "NR__spec_t__os_invariant__next_step_preserves_inv_basic"
+    d = Path(tempfile.mkdtemp(prefix="evtest_", dir=str(paths.RUN)))
+    lim = sbx.limits
+    try:
+        pr = d / "state/superopt"
+        pr.mkdir(parents=True)
+        (pr / "prune").write_text('#!/usr/bin/env bash\ncp "$2" "$4"\n'
+                                  'python3 -c "b = bytearray(400 << 20); import time; time.sleep(30)"\n')
+        (pr / "prune").chmod(0o755)
+        (d / "out").mkdir()
+        orig = Path(tasks.task(task_id)["source_path"]).read_text()
+        with patched(sbx, limits=lambda cpus, mem_gb, unit=None: lim(cpus, 0.1, unit)):
+            r = se.eval_task(pr, "k", task_id, orig, d / "out", workers=1, deadline_s=120, verifier=None,
+                             cache_root=d / "cache", input_rlimit=1.0)
+        assert r["scope_oom"] is True and r["killed_at_deadline"] is True and r["prune_rc"] != 0, r
+        assert r["prune_wall_s"] < 60 and r["verify_proof_okay"] is None and r["rlimit"] == 1.0, r  # OUT.rs = input
+        assert se._arm_agg([r])["n_scope_oom"] == 1
+    finally:
+        shutil.rmtree(d)
+
+
+def test_hidden_ledger_counter_under_lock():
+    """R6-11: n_hidden_eval is assigned on the ledger as it is when the result is recorded; a
+    concurrent run of the same trees that recorded first wins (no second draw is recorded)."""
+    d = Path(tempfile.mkdtemp(prefix="evtest_", dir=str(paths.RUN)))
+    priv = d / "kernel_private"
+    rows = [{"task_id": "t1", "first": "inc", "inc": _arm(100.0, 10.0), "cand": _arm(80.0, 10.0),
+             "load_start": "", "load_end": ""}]
+    inject = []
+
+    def fake_rows(arms, tids, texts, irl, work, parallel, workers, deadline_s, first=None):
+        for line in inject:  # another evaluation records while this one runs
+            with se._ledger_path().open("a") as f:
+                f.write(json.dumps(line) + "\n")
+        inject.clear()
+        return [json.loads(json.dumps(r)) for r in rows]
+
+    try:
+        trees = []
+        for n in ("inc", "c1", "c2"):
+            (d / n).mkdir()
+            (d / n / "prune").write_text(f"# {n}\n")
+            trees.append(d / n)
+        inc, c1, c2 = trees
+        with patched(se, PRIVATE=priv, HIDDEN_ROOT=priv / "superopt_hidden", human_text=lambda t: "x",
+                     hidden_tasks=lambda parallel=3: (["t1"], {"t1": {"rlimit": 100.0}}), _paired_rows=fake_rows):
+            other = {"key": "other trees", "judge": se.judge_hash(), "n": 1, "summary": {}, "full": {}}
+            inject.append(other)
+            s1 = se.evaluate_paired_hidden(inc, None, c1, None, d / "v1", confirm=False)
+            assert s1["n_hidden_eval"] == 2 and s1["repeat_of_hidden_eval"] is None, s1
+            # the same trees as c2, recorded by a concurrent run (n 3) after this run's start check
+            key2 = se._ledger_key(se._arms(inc, None, c2, None))
+            rec = {"key": key2, "judge": se.judge_hash(), "n": 3, "summary": {},
+                   "full": {"n_tasks": 1, "paired": {"wins": 0, "losses": 1, "gm_cost_ratio_cand_over_inc": 1.25}}}
+            inject.append(rec)
+            s2 = se.evaluate_paired_hidden(inc, None, c2, None, d / "v2", confirm=False)
+            assert s2["repeat_of_hidden_eval"] == 3 and s2["paired"]["losses"] == 1, s2
+            assert se.hidden_full_summary(d / "v2")["paired"]["gm_cost_ratio_cand_over_inc"] == 1.25
+            assert [x["n"] for x in se._ledger()] == [1, 2, 3], se._ledger()
+            sup = [json.loads(p.read_text()) for p in priv.glob("superopt_hidden/v2_*/summary_full.json")]
+            assert len(sup) == 1 and sup[0]["superseded_by_ledger_n"] == 3 and sup[0]["rows"]
+    finally:
         shutil.rmtree(d)
 
 
@@ -580,12 +806,17 @@ def test_hidden_paired_eval_shows_aggregates_only():
                      vanilla_wall=lambda text: 3.0, run_pruner=run, wait_mem=lambda w: None), \
                 patched(se.vp, verify_proof=lambda o, c: {"okay": "BADTASK" not in c, "problems": []}):
             summ = se.evaluate_paired_hidden(inc, None, cand, None, out, parallel=3, workers=1, deadline_s=5)
+            fs = se.hidden_full_summary(out)  # R6-10: the full-precision summary behind it
             # R5-3: the same trees under the same judge: the recorded result, no fresh draw
             n_calls = len(calls)
-            again = se.evaluate_paired_hidden(inc, None, cand, None, out, parallel=3, workers=1, deadline_s=5)
+            out2 = d / "visible/eval_hidden_again"
+            again = se.evaluate_paired_hidden(inc, None, cand, None, out2, parallel=3, workers=1, deadline_s=5)
             assert again["repeat_of_hidden_eval"] == 1 and len(calls) == n_calls and summ["n_hidden_eval"] == 1
-            (out / "summary.json").write_text(json.dumps(summ, indent=1))
-            (cand / "extra.txt").write_text("other tree\n")  # the error case below must not hit the ledger
+            assert summ["repeat_of_hidden_eval"] is None and {**summ, "repeat_of_hidden_eval": 1} == again
+            fs2 = se.hidden_full_summary(out2)  # a ledger hit: the original's full summary for the new dir
+            assert fs2 == {**fs, "repeat_of_hidden_eval": 1}, (fs2, fs)
+            assert se.hidden_full_summary(d / "visible/nowhere") is None
+            (cand / "extra.txt").write_text("other tree\n")  # the error cases below must not hit the ledger
             # an error is re-raised without details
             def boom(*a, **k):
                 raise KeyError(f"failure on {E[1]}")
@@ -595,15 +826,33 @@ def test_hidden_paired_eval_shows_aggregates_only():
                     raise AssertionError("no error")
                 except RuntimeError as e:
                     assert E[1] not in str(e) and "kernel_private" in str(e), e
+            # R6-6: a scope that did not start is re-raised as such, without details, nothing recorded
+            def no_scope(*a, **k):
+                raise sbx.ScopeError(f"Failed to connect to bus ({E[2]})")
+            with patched(se, run_pruner=no_scope):
+                try:
+                    se.evaluate_paired_hidden(inc, None, cand, None, d / "visible/eval_err", parallel=2, workers=1)
+                    raise AssertionError("no error")
+                except sbx.ScopeError as e:
+                    assert E[2] not in str(e) and "kernel_private" in str(e), e
+            ledger = se._ledger()
+        assert len(ledger) == 1 and ledger[0]["n"] == 1 and ledger[0]["full"]["paired"] == fs["paired"], ledger
         n_bad = sum(1 for i in range(len(E)) if i % 9 == 4)
-        assert summ["n_tasks"] == len(E) - n_bad and summ["n_excluded"] == n_bad, summ
-        assert summ["cand"]["n_rule_rejected"] > 0 and summ["cand"]["n_failures"] == summ["cand"]["n_rule_rejected"]
-        assert summ["paired"]["n_inc_first"] in (summ["n_tasks"] // 2, (summ["n_tasks"] + 1) // 2)
+        assert summ["n_tasks"] == len(E) - n_bad and fs["n_excluded"] == n_bad, fs
+        assert fs["cand"]["n_rule_rejected"] > 0 and fs["cand"]["n_failures"] == fs["cand"]["n_rule_rejected"]
+        assert fs["paired"]["n_inc_first"] in (summ["n_tasks"] // 2, (summ["n_tasks"] + 1) // 2)
         assert sum(summ["paired"][k] for k in ("wins", "losses", "ties", "noisy")) == summ["n_tasks"]
         # both arms ran fresh on every usable task, and once more on the non-tied ones (decision 42)
         want = {(t, a) for t in E if "BADTASK" not in fake[t][1] for a in ("inc", "cand")}
-        assert set(calls) == want and summ["paired"]["n_confirm_pass"] > 0, summ["paired"]
-        assert len(calls) == len(want) + 2 * summ["paired"]["n_confirm_pass"], (len(calls), summ["paired"])
+        assert set(calls) == want and fs["paired"]["n_confirm_pass"] > 0, fs["paired"]
+        assert len(calls) == len(want) + 2 * fs["paired"]["n_confirm_pass"], (len(calls), fs["paired"])
+        # R6-3: the visible summary is minimal; the full one has what the verdict needs, full precision
+        assert set(summ) == {"n_tasks", "n_hidden_eval", "repeat_of_hidden_eval", "paired"}, sorted(summ)
+        assert set(summ["paired"]) == set(se.VISIBLE_PAIRED), sorted(summ["paired"])
+        for k in ("gm_cost_ratio_cand_over_inc", "gm_prune_wall_ratio_cand_over_inc"):
+            assert summ["paired"][k] == float(f"{fs['paired'][k]:.2g}") != fs["paired"][k], k
+        for k in ("max_log_cost_ratio", "se_log_cost_ratio", "sign_p", "wins", "losses"):
+            assert fs["paired"][k] is not None, k
         # the visible dir: one summary of aggregates, nothing per task
         assert sorted(p.name for p in out.rglob("*")) == ["summary.json"], list(out.rglob("*"))
         vis = (out / "summary.json").read_text()
@@ -612,8 +861,9 @@ def test_hidden_paired_eval_shows_aggregates_only():
             for needle in (t, t.rsplit("__", 1)[0], t.rsplit("__", 1)[-1]):
                 assert needle not in vis, needle
         for m in ("HUMANPROOF", "OUTMARK", "LOGTAIL", "nb_lemma", "assert(", "prune_wall_s_total",
-                  "geomean_prune_wall_s"):
-            assert m not in vis, m  # R5-9: no absolute walls in the visible summary
+                  "geomean_prune_wall_s", "max_log", "sign_p", "se_log", "sd_log", "n_rule_rejected", "n_failures",
+                  "n_killed", "n_accepted", "n_improved", "n_confirm_pass", "size_ratio", "n_inc_first"):
+            assert m not in vis, m  # R5-9, R6-3
         for v in nums:
             for form in (repr(v), str(round(v, 3))):
                 assert form not in vis, form
@@ -628,7 +878,8 @@ def test_hidden_paired_eval_shows_aggregates_only():
         assert len(list(priv.glob("superopt_hidden/*/inc/*.rs"))) == summ["n_tasks"]
         assert len(list(priv.glob(f"human_{se.judge_hash()}/*.json"))) == len(E)
         assert not (d / "visible_cache").exists() or not any((d / "visible_cache").rglob("*.json"))
-        assert sorted(p.name for p in (d / "visible").iterdir()) == ["eval_err", "eval_hidden"]
+        assert sorted(p.name for p in (d / "visible").iterdir()) == ["eval_err", "eval_hidden", "eval_hidden_again"]
+        assert len(list(priv.glob("superopt_hidden_full/*.json"))) == 2  # out and out2
         assert list((d / "visible/eval_err").iterdir()) == []
         # evaluate() and evaluate_paired() refuse hidden tasks with a visible out dir
         for f in (lambda: se.evaluate(inc, None, E[:2], d / "visible/x"),

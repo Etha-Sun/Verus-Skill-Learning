@@ -67,10 +67,11 @@ def main() -> None:
     cfg = Path(sys.argv[1]) if len(sys.argv) > 1 else paths.RUN / _j.loads((paths.RUN / "baseline.json").read_text())["config"]
     from kernel import verifier_eval as ve
     vbuild = ve.build(cfg / "verifier") if (cfg / "verifier/verify").exists() else None
-    extra = [p for p in (cfg, vbuild) if p is not None]
     report["config"], report["vbuild"], report["kernel_hash"] = str(cfg), str(vbuild), ep.kernel_hash()
-    # one grep over the whole visible filesystem inside the sandbox
-    pre = ep.sandbox_prefix(edir, extra_ro=extra)
+    # one grep over the whole visible filesystem inside the sandbox (the build at its fixed
+    # in-sandbox path, as episodes mount it)
+    from kernel import sandbox as _sbx
+    pre = ep.sandbox_prefix(edir, extra_ro=[cfg], at_ro={_sbx.IN_VBUILD: vbuild} if vbuild else None)
     # the needle file itself lives in the episode dir: exclude it
     cmd = pre + ["bash", "-c", f"grep -rIlF -f '{nfile}' / --exclude-dir=proc --exclude-dir=sys --exclude-dir=dev "
                                 f"2>/dev/null | grep -v '^{edir}' | head -50"]

@@ -145,7 +145,7 @@ def write_tools(ws: Path, edir: Path, cfg: dict) -> None:
 
 
 def sandbox_prefix(edir: Path, extra_ro: list[Path] = (), no_net: bool = False,
-                   writable: list[Path] | None = None) -> list[str]:
+                   writable: list[Path] | None = None, at_ro: dict | None = None) -> list[str]:
     """bwrap: the whole host read-only, then tmpfs over every home and the
     study's data roots (ground truth, run outputs, repo, secrets, Codex/Claude
     state); re-expose read-only only toolchains, the node/codex install and the
@@ -153,6 +153,9 @@ def sandbox_prefix(edir: Path, extra_ro: list[Path] = (), no_net: bool = False,
     per-episode dir is /tmp. Network is blocked for agent commands by Codex's
     workspace-write sandbox (checked in leak_test)."""
     out = sbx.base(net=not no_net) + ["--bind", str(edir / "tmp"), "/tmp"]
+    # R6-1(b): the verifier build is made and used at a fixed in-sandbox path (sbx.IN_VBUILD);
+    # absolute paths a build writes into its output must resolve the same in the episode
+    out += sbx.at(ro=at_ro)
     out += sbx.ro(paths.CACHE / "rustup", paths.CACHE / "cargo", paths.TOOLCHAIN, paths.NODE.resolve(), KERNEL_RO,
                   *extra_ro)
     # `bash -lc` (how Codex runs commands) sources /etc/profile, which resets PATH: keep ours
@@ -306,8 +309,9 @@ def episode(task: dict, config_dir: Path, rep: int, out_dir: Path, *, budget: in
         vdir, sdir = config_dir / "verifier", config_dir / "superopt"
         vbuild = verifier_eval.build(vdir) if (vdir / "verify").exists() else paths.RUN / "verifier_build/none"
         vbuild.mkdir(parents=True, exist_ok=True)
-        cfg.update(_check=str(config_dir / "check"), _vdir=str(vdir), _sdir=str(sdir), _vbuild=str(vbuild))
-        extra_ro = [config_dir, vbuild]
+        cfg.update(_check=str(config_dir / "check"), _vdir=str(vdir), _sdir=str(sdir), _vbuild=str(sbx.IN_VBUILD),
+                   _vbuild_host=str(vbuild))
+        extra_ro = [config_dir]
         (edir / "vcache").mkdir()
     src = Path(task["source_path"]).read_text()
     (ws / "input.rs").write_text(src)
@@ -369,7 +373,8 @@ def episode(task: dict, config_dir: Path, rep: int, out_dir: Path, *, budget: in
              agents]
     if not proxy:
         raise ValueError("episodes run through the usage proxy (it holds the API key; the sandbox gets a dummy)")
-    cmd = sandbox_prefix(edir, extra_ro) + codex
+    cmd = sandbox_prefix(edir, extra_ro, at_ro={sbx.IN_VBUILD: cfg["_vbuild_host"]} if cfg.get("_vbuild_host") else None) \
+        + codex
     if not proxy_token:
         raise ValueError("episodes need the batch's proxy token (the proxy refuses unauthenticated requests)")
     env = sbx.clean_env({}, CODEX_HOME=str(edir / "codex_home"), HOME=str(paths.HOME),

@@ -7,7 +7,8 @@ For each task of the set (default: L = learning pool, human proofs):
      offered as VSL_FAST_VERIFY), with a deadline; OUT.rs as it is at the deadline counts.
      TARGET is the target function's name (the old TASK_ID slot; its last `__` component is
      the same name). Nothing else names the task: no task id in argv, env, cwd or any path
-     the pruner sees (R3: a pruner could look its answers up by task id);
+     the pruner sees (R3: a pruner could look its answers up by task id); its dirs are at
+     fixed in-sandbox paths, so nothing it sees or logs names a host path under RUN (R6-1(b));
   2. trusted check: verify_proof(ORIG, OUT) with vanilla Verus (+ guard + trust-escape scan),
      and the neighbour rule (R4 F9): every fn of the task file other than the target (item
      text incl. attributes, comments stripped, whitespace normalized, same order) and the
@@ -36,8 +37,13 @@ alternates with the task index), both fresh (no per-task cache), and reports per
 and the paired statistics (geomean over tasks of cand/inc cost, wins / losses / ties).
 evaluate_paired_hidden() (R4 F3) does the same on the hidden set, the E tasks whose human proof
 the kernel accepts: baselines, per-task outputs, logs and rows stay in RUN/kernel_private; the
-out dir (meta-visible) gets aggregates only (counts, geomeans; no task id, per-task number,
-proof text or log tail).
+out dir (meta-visible) gets a minimal summary (R6-3: task count, W/L/T/noisy, the cost and wall
+geomean ratios at 2 significant digits); the keep verdict reads the full-precision summary,
+hidden_full_summary(out dir), kept in RUN/kernel_private (R6-10).
+
+Every pruner runs in its own scope (sandbox.run_limited, R6-6): its exit status and a scope stop
+for exceeding MemoryMax (counted as killed; OUT.rs as it is counts) are in the rows; a scope that
+did not start raises sandbox.ScopeError and nothing of that run is cached or summarized.
 
 paired_wall() times two (pruner, verifier) pairs back to back per task in one time window
 (alternating order, no cache, no judge).
@@ -60,8 +66,8 @@ import re
 import secrets
 import shutil
 import statistics
-import subprocess
 import sys
+import tempfile
 import time
 import traceback
 from functools import lru_cache
@@ -243,36 +249,42 @@ def pruner_key(pruner: Path, verifier=_AUTO) -> str:
     return h.hexdigest()[:16]
 
 
-def sandbox(pruner: Path, work: Path, extra_ro: list[Path] = ()) -> list[str]:
+def sandbox(pruner: Path, work: Path, verifier: Path | None = None, vbuild: Path | None = None) -> list[str]:
+    """R6-1(b): the pruner, its work dir, the verifier copy and its build dir at fixed
+    in-sandbox paths (sbx.IN_*), cwd = the work dir."""
     return (sbx.base(net=False) + ["--tmpfs", "/tmp"]
-            + sbx.ro(paths.CACHE / "rustup", paths.CACHE / "cargo", paths.TOOLCHAIN, paths.CACHE / "build", pruner,
-                     *extra_ro)
-            + sbx.rw(work) + ["--"])
+            + sbx.ro(paths.CACHE / "rustup", paths.CACHE / "cargo", paths.TOOLCHAIN, paths.CACHE / "build")
+            + sbx.at(ro={sbx.IN_PRUNER: pruner, sbx.IN_VERIFIER: verifier, sbx.IN_VBUILD: vbuild},
+                     rw={sbx.IN_WORK: work})
+            + ["--chdir", str(sbx.IN_WORK), "--"])
 
 
 def prune_cmd(pruner: Path, verifier: Path | None, work: Path, target: str, workers: int,
               deadline_s: int) -> tuple[list[str], dict]:
-    """Command and environment of one pruner run in `work` (an anonymous dir). The only task
-    information is the input files and the target fn name (argv[3])."""
+    """Sandbox command (without the scope prefix) and environment of one pruner run in `work`
+    (an anonymous dir, seen as sbx.IN_WORK). The only task information is the input files and
+    the target fn name (argv[3]); no argv, env or cwd entry names a host path under RUN (R6-1(b))."""
+    w = sbx.IN_WORK
     env = paths.verus_env()
     env.update(PRUNE_WORKERS=str(workers), PRUNE_DEADLINE=str(int(time.time() + deadline_s)),
-               TMPDIR=str(work / "tmp"), HOME=str(paths.HOME))
-    extra = []
+               TMPDIR=str(w / "tmp"), HOME=str(paths.HOME))
+    b = None
     if verifier is not None:
         from kernel.verifier_eval import build
         b = build(verifier)
-        env.update(VSL_FAST_VERIFY=str(verifier / "verify"), VSL_VERUS=str(paths.VERUS), VSL_VERIFIER_BUILD=str(b),
-                   VSL_VERIFIER_CACHE=str(work / "vcache"))
-        extra = [verifier, b]
-    cmd = sbx.limits(workers, 4 * workers + 2) + sandbox(pruner, work, extra) + [
-        str(pruner / "prune"), str(work / "orig.rs"), str(work / "proof.rs"), target, str(work / "out.rs")]
-    return cmd, env
+        env.update(VSL_FAST_VERIFY=str(sbx.IN_VERIFIER / "verify"), VSL_VERUS=str(paths.VERUS),
+                   VSL_VERIFIER_BUILD=str(sbx.IN_VBUILD), VSL_VERIFIER_CACHE=str(w / "vcache"))
+    cmd = sandbox(pruner, work, verifier, b) + [
+        str(sbx.IN_PRUNER / "prune"), str(w / "orig.rs"), str(w / "proof.rs"), target, str(w / "out.rs")]
+    return cmd, sbx.scrub(env)
 
 
 def run_pruner(pruner: Path, verifier: Path | None, orig: str, proof_text: str, target: str, workers: int,
                deadline_s: int) -> dict:
-    """One sandboxed pruner run in a fresh kernel-private dir (deleted afterwards).
-    Returns out (text of OUT.rs if a plain file, else None), wall, killed, log (tail)."""
+    """One sandboxed pruner run in a fresh kernel-private dir (deleted afterwards), in its own
+    scope (sbx.run_limited). Returns out (text of OUT.rs if a plain file, else None), wall,
+    killed (deadline or a scope stopped for exceeding MemoryMax: OUT.rs as it is counts),
+    scope_oom, rc, log (tail). Raises sbx.ScopeError when the scope did not start."""
     WORK_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     work = WORK_ROOT / secrets.token_hex(8)
     work.mkdir()
@@ -283,20 +295,15 @@ def run_pruner(pruner: Path, verifier: Path | None, orig: str, proof_text: str, 
         if verifier is not None:
             (work / "vcache").mkdir()
         cmd, env = prune_cmd(pruner, verifier, work, target, workers, deadline_s)
-        t0 = time.monotonic()
-        killed = False
-        with (work / "prune.log").open("w") as log:
-            p = subprocess.Popen(cmd, cwd=work, env=env, stdout=log, stderr=subprocess.STDOUT,
-                                 start_new_session=True)
-            try:
-                p.wait(timeout=deadline_s)
-            except subprocess.TimeoutExpired:
-                killed = True
-                os.killpg(p.pid, 9)
-                p.wait()
-        wall = time.monotonic() - t0
-        log = sbx.read_regular(work / "prune.log") or ""
-        return {"out": sbx.read_regular(work / "out.rs"), "wall": wall, "killed": killed, "log": log[-20000:]}
+        # an anonymous host file, not one in the work dir: the sandbox's /proc/1/fd/1 would name it
+        with tempfile.TemporaryFile() as logf:
+            r = sbx.run_limited(cmd, workers, 4 * workers + 2, timeout=deadline_s, cwd=work, env=env,
+                                stdout=logf)
+            logf.seek(0, os.SEEK_END)
+            logf.seek(max(0, logf.tell() - 80000))
+            log = logf.read().decode(errors="replace")
+        return {"out": sbx.read_regular(work / "out.rs"), "wall": r["wall"], "killed": r["killed"] or r["scope_oom"],
+                "scope_oom": r["scope_oom"], "rc": r["rc"], "log": log[-20000:]}
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -498,10 +505,11 @@ def eval_task(pruner: Path, phash: str, task_id: str, proof_text: str, out_dir: 
     cf_.parent.mkdir(parents=True, exist_ok=True)
     orig = _task_file(task_id)
     target = _target(task_id)
-    run = run_pruner(pruner, v, orig, proof_text, target, workers, deadline_s)
+    run = run_pruner(pruner, v, orig, proof_text, target, workers, deadline_s)  # ScopeError: nothing cached
     (out_dir / f"{task_id}.prune.log").write_text(run["log"])
     r = {"task_id": task_id, "pruner": phash, "prune_wall_s": round(run["wall"], 3),
-         "killed_at_deadline": run["killed"]}
+         "killed_at_deadline": run["killed"], "scope_oom": run.get("scope_oom", False),
+         "prune_rc": run.get("rc")}
     r.update(judge(orig, target, proof_text, run["out"], input_rlimit))
     (out_dir / f"{task_id}.rs").write_text(run["out"] if r["accepted"] else proof_text)
     shutil.copy(out_dir / f"{task_id}.rs", cf_.with_suffix(".rs"))
@@ -567,6 +575,7 @@ def evaluate(pruner: Path, verifier, task_ids: list[str], out_dir: Path, paralle
             "n_failures": sum(bool(r["failure"]) for r in rows),
             "n_rule_rejected": sum(bool(r.get("rule_rejected")) for r in rows),
             "n_killed": sum(r["killed_at_deadline"] for r in rows),
+            "n_scope_oom": sum(bool(r.get("scope_oom")) for r in rows),
             "prune_wall_s_total": round(sum(r["prune_wall_s"] for r in rows), 1),
             # end-to-end time of the check pipeline (pruner incl. its own verification) per proof;
             # for a comparison use evaluate_paired (same time window), not two of these
@@ -618,7 +627,8 @@ def _paired_rows(arms: dict, task_ids: list[str], texts: dict, input_rlimits: di
             (work / a / f"{t}.prune.log").write_text(run["log"])
             if run["out"] not in memo:
                 memo[run["out"]] = judge(orig, target, text, run["out"], irl, measure_wall=False)
-            r = dict(memo[run["out"]], prune_wall_s=round(run["wall"], 3), killed_at_deadline=run["killed"])
+            r = dict(memo[run["out"]], prune_wall_s=round(run["wall"], 3), killed_at_deadline=run["killed"],
+                     scope_oom=run.get("scope_oom", False), prune_rc=run.get("rc"))
             (work / a / f"{t}.rs").write_text(run["out"] if r["accepted"] else text)
             row[a] = r
         return row
@@ -671,6 +681,7 @@ def _arm_agg(rs: list[dict]) -> dict:
             "n_failures": sum(bool(r["failure"]) for r in rs),
             "n_rule_rejected": sum(bool(r.get("rule_rejected")) for r in rs),
             "n_killed": sum(bool(r["killed_at_deadline"]) for r in rs),
+            "n_scope_oom": sum(bool(r.get("scope_oom")) for r in rs),
             "geomean_prune_wall_s": geomean(walls) if rs else None,
             "prune_wall_s_total": round(sum(r["prune_wall_s"] for r in rs), 1)}
 
@@ -769,7 +780,12 @@ def evaluate_paired(inc_pruner: Path, inc_verifier, cand_pruner: Path, cand_veri
 
 def _ledger_path() -> Path:
     return PRIVATE / "hidden_ledger.jsonl"  # resolved at call time (tests move PRIVATE)
-_WALL_KEYS = ("geomean_prune_wall_s", "prune_wall_s_total")
+
+
+def _full_path(out_dir: Path) -> Path:
+    """Kernel-private file of the full summary behind out_dir/summary.json (by out dir path)."""
+    h = hashlib.sha256(str(Path(out_dir).resolve()).encode()).hexdigest()[:24]
+    return PRIVATE / "superopt_hidden_full" / f"{h}.json"
 
 
 def _sig(x, d: int = 3):
@@ -783,20 +799,42 @@ def _sig(x, d: int = 3):
     return x
 
 
+VISIBLE_PAIRED = ("n_paired", "wins", "losses", "ties", "noisy", "gm_cost_ratio_cand_over_inc",
+                  "gm_prune_wall_ratio_cand_over_inc")
+
+
 def _visible(summ: dict) -> dict:
-    """R5-9: the meta-visible form of a hidden summary. A pruner sees the hidden proofs while it
-    runs and could encode them in its timing: no absolute walls, 3 significant digits, the wall
-    ratio at 2."""
-    v = {k: x for k, x in summ.items() if k not in ("load",)}
-    for a in ARMS:
-        if isinstance(v.get(a), dict):
-            v[a] = {k: x for k, x in v[a].items() if k not in _WALL_KEYS}
-    v = _sig(v)
-    if isinstance(v.get("paired"), dict):
-        for k in ("gm_prune_wall_ratio_cand_over_inc", "sd_log_prune_wall_ratio"):
-            if isinstance(v["paired"].get(k), float):
-                v["paired"][k] = float(f"{v['paired'][k]:.2g}")
-    return v
+    """R5-9, R6-3: the meta-visible form of a hidden summary. A pruner sees the hidden proofs
+    while it runs and could encode facts about them in exact per-arm counts, a single task's
+    max ratio or 3-digit floats: only the task count, the evaluation counters, W/L/T/noisy and
+    the two geomean ratios at 2 significant digits. The keep verdict is computed on the full
+    summary (hidden_full_summary), never on this."""
+    p = summ.get("paired") or {}
+    return {"n_tasks": summ.get("n_tasks"), "n_hidden_eval": summ.get("n_hidden_eval"),
+            "repeat_of_hidden_eval": summ.get("repeat_of_hidden_eval"),
+            "paired": {k: _sig(p.get(k), 2) for k in VISIBLE_PAIRED}}
+
+
+def _store_full(out_dir: Path, full: dict, vis: dict) -> None:
+    f = _full_path(out_dir)
+    f.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _atomic_write(f, json.dumps({"out_dir": str(Path(out_dir).resolve()), "visible": vis, "summary": full}, indent=1))
+
+
+def hidden_full_summary(out: Path) -> dict | None:
+    """R6-10: the full-precision summary (per-arm aggregates, paired statistics incl.
+    max_log_cost_ratio, se_log_cost_ratio, sign_p) of the hidden paired evaluation whose visible
+    summary is out/summary.json; kept in RUN/kernel_private only. None if there is none or
+    out/summary.json is not its visible form."""
+    f = _full_path(out)
+    if not f.exists():
+        return None
+    d = json.loads(f.read_text())
+    try:
+        vis = json.loads((Path(out) / "summary.json").read_text())
+    except (OSError, ValueError):
+        return None
+    return d["summary"] if d.get("visible") == vis else None
 
 
 def _ledger_key(arms: dict) -> str:
@@ -816,6 +854,23 @@ def _ledger() -> list[dict]:
     return out
 
 
+def _from_ledger(hit: dict, out_dir: Path) -> dict:
+    """R5-3: the recorded result of the same trees under the same judge, for a new out dir
+    (visible summary there, full summary retrievable with hidden_full_summary(out_dir))."""
+    full = hit.get("full")
+    if full is None:  # a row written before R6-10 has the visible summary only; the private dir has the full one
+        try:
+            full = {k: v for k, v in json.loads((Path(hit["priv"]) / "summary_full.json").read_text()).items()
+                    if k not in ("rows", "out_dir", "excluded")}
+        except (OSError, ValueError, KeyError):
+            full = dict(hit["summary"])
+    full = {**full, "n_hidden_eval": hit["n"], "repeat_of_hidden_eval": hit["n"]}
+    vis = _visible(full)
+    _store_full(out_dir, full, vis)
+    (out_dir / "summary.json").write_text(json.dumps(vis, indent=1))
+    return vis
+
+
 def hidden_tasks(parallel: int = 3) -> tuple[list[str], dict]:
     """The hidden set: the E tasks whose human baseline (kernel-private) is usable."""
     ids = list(tasks.splits()["E"])
@@ -828,20 +883,21 @@ def evaluate_paired_hidden(inc_pruner: Path, inc_verifier, cand_pruner: Path, ca
     """evaluate_paired on the hidden set (R4 F3): the E tasks' human proofs, which the meta-agent
     never sees. Baselines (RUN/kernel_private/human_<judge>), per-task rows, outputs and logs
     (RUN/kernel_private/superopt_hidden/<out name>_<time>_<rand>/) stay private; out_dir/summary.json
-    and the return value hold aggregates only: counts, geomeans, the sd of the log cost ratio; no
-    task id, per-task number, proof text or log tail. An error is re-raised without details
-    (they are in the private dir's error.txt)."""
+    and the return value are the minimal visible form (_visible, R6-3); the full summary is
+    hidden_full_summary(out_dir) (R6-10). An error is re-raised without details (they are in the
+    private dir's error.txt); a scope failure as sbx.ScopeError, nothing recorded."""
     out_dir.mkdir(parents=True, exist_ok=True)
     PRIVATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     HIDDEN_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     arms = _arms(inc_pruner, inc_verifier, cand_pruner, cand_verifier)
     key = _ledger_key(arms)
-    prev = _ledger()
-    hit = next((x for x in prev if x.get("key") == key), None)
-    if hit:  # R5-3: the same trees under the same judge get the recorded result, not a fresh draw
-        vis = {**hit["summary"], "repeat_of_hidden_eval": hit["n"]}
-        (out_dir / "summary.json").write_text(json.dumps(vis, indent=1))
-        return vis
+    # R5-3: the same trees under the same judge get the recorded result, not a fresh draw. Checked
+    # outside the lock: two runs of the same trees started together both run, and the one that
+    # records second gets the first one's result (below). Only manual parallel runs can do that;
+    # the loop evaluates its arms one after another.
+    hit = next((x for x in _ledger() if x.get("key") == key), None)
+    if hit:
+        return _from_ledger(hit, out_dir)
     priv = HIDDEN_ROOT / f"{out_dir.name}_{int(time.time())}_{secrets.token_hex(3)}"
     priv.mkdir(mode=0o700)
     try:
@@ -856,18 +912,30 @@ def evaluate_paired_hidden(inc_pruner: Path, inc_verifier, cand_pruner: Path, ca
                                load0)
         summ.update(set="hidden: E tasks whose human proof the kernel accepts (kernel-private)",
                     n_candidates=len(hb), n_excluded=len(hb) - len(ok))
-        # R5-3: how many hidden evaluations this judge has run (alpha accumulates over them)
-        summ["n_hidden_eval"] = 1 + sum(1 for x in prev if x.get("judge") == judge_hash())
-        full = {**summ, "out_dir": str(out_dir), "excluded": [t for t in hb if t not in ok], "rows": rows}
-        (priv / "summary_full.json").write_text(json.dumps(full, indent=1))
+        extra = {"out_dir": str(out_dir), "excluded": [t for t in hb if t not in ok], "rows": rows}
+    except sbx.ScopeError:
+        (priv / "error.txt").write_text(traceback.format_exc())
+        raise sbx.ScopeError("scope failure in the hidden paired evaluation (details in kernel_private)") from None
     except Exception:  # noqa: BLE001
         (priv / "error.txt").write_text(traceback.format_exc())
         raise RuntimeError("hidden paired evaluation failed (details in kernel_private)") from None
-    vis = _visible(summ)
     with _flock(PRIVATE / ".hidden_ledger.lock"):
-        with _ledger_path().open("a") as f:
-            f.write(json.dumps({"key": key, "judge": judge_hash(), "n": summ["n_hidden_eval"], "t": time.time(),
-                                "priv": str(priv), "summary": vis}) + "\n")
+        # R6-11: n_hidden_eval (how many hidden evaluations this judge has run; alpha accumulates
+        # over them) is assigned on the ledger as it is under the lock
+        prev = _ledger()
+        hit = next((x for x in prev if x.get("key") == key), None)
+        if hit is None:
+            summ.update(n_hidden_eval=1 + sum(1 for x in prev if x.get("judge") == judge_hash()),
+                        repeat_of_hidden_eval=None)
+            vis = _visible(summ)
+            with _ledger_path().open("a") as f:
+                f.write(json.dumps({"key": key, "judge": judge_hash(), "n": summ["n_hidden_eval"], "t": time.time(),
+                                    "priv": str(priv), "summary": vis, "full": summ}) + "\n")
+    (priv / "summary_full.json").write_text(json.dumps(
+        {**summ, **extra, "superseded_by_ledger_n": hit["n"] if hit else None}, indent=1))
+    if hit:  # a concurrent run of the same trees recorded first
+        return _from_ledger(hit, out_dir)
+    _store_full(out_dir, summ, vis)
     (out_dir / "summary.json").write_text(json.dumps(vis, indent=1))  # the only meta-visible output
     return vis
 
@@ -894,6 +962,7 @@ def paired_wall(a: tuple, b: tuple, task_ids: list[str], out_dir: Path, inputs: 
             run = run_pruner(p, v, orig, text, target, workers, deadline_s)
             res[f"wall_{arm}"] = round(run["wall"], 3)
             res[f"killed_{arm}"] = run["killed"]
+            res[f"rc_{arm}"] = run.get("rc")
             res[f"changed_{arm}"] = run["out"] is not None and run["out"] != text
             res[f"load_{arm}"] = loadavg()
         res["ratio_b_over_a"] = max(res["wall_b"], 1e-3) / max(res["wall_a"], 1e-3)

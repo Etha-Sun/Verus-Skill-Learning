@@ -12,8 +12,13 @@ Contract of the mutable object `verifier/` in the state:
                                 read-only: Verus sources (VSL_VERUS_SRC = vanilla bb1f342,
                                 VSL_VERUS_SRC_DEV = the latest E3-E12 tree, the starting point;
                                 VSL_VERUS_SRC_FAST = an older fast tree), toolchains, cargo cache;
-                                OUT = RUN/verifier_build/<hash>; the kernel's log and completion
-                                marker are RUN/verifier_build/<hash>.log / <hash>.done.json (outside OUT).
+                                capped at 16 cores and 48 GB (R6-12); OUT is
+                                RUN/verifier_build/<hash>, seen at the same fixed path as
+                                VSL_VERIFIER_BUILD later (sandbox.IN_VBUILD); the kernel's log and
+                                completion marker are RUN/verifier_build/<hash>.log / <hash>.done.json
+                                (outside OUT).
+The kernel's dirs are bound at fixed in-sandbox paths (sandbox.IN_*: copy, build, cache, work dir;
+R6-1(b)): nothing a copy sees names a host path under RUN.
 
 The vanilla Verus binary and its verdict stay the only judge of solved / valid.
 
@@ -26,6 +31,8 @@ Evaluation (fixed here; the meta-agent cannot change it):
               (assert, reveal/hide, broadcast use, and lemma calls inside proof fns or proof
               blocks; never a `let` or an exec statement) from the proof region (target fn + fns
               the task file lacks) and adds random comment lines, so an exact-content table misses.
+              Each chosen source also enters once unmodified (random comment lines only; R6-5:
+              the full-length proofs vanilla verifies, a pos file of realistic length).
               Seed from os.urandom, recorded only in RUN/kernel_private, as are the mutants, the
               per-file rows and the copies' VSL_VERIFIER_CACHE dirs (deleted after the run). The
               meta-visible eval dir gets aggregates only.
@@ -40,13 +47,25 @@ Evaluation (fixed here; the meta-agent cannot change it):
   score = 0.5 * sum(copy wall on pos, a false fail charged copy + vanilla wall) / sum(vanilla wall on pos)
         + 0.5 * sum(copy wall on neg) / sum(vanilla wall on neg)
   keep iff  false fails <= 5% of pos (absolute), false passes <= the incumbent's on the same files,
+            false fails on the replay set <= the incumbent's on the same files (vanilla itself: 0),
             and score <= 0.90 x the incumbent's score on the same files (vanilla itself: 1.0),
             in the first pass and in a confirmation pass on another fresh mutant set (new seed,
-            new caches; run only when the first pass keeps);
+            new caches, no replay; run only when the first pass keeps);
   gain = ln(incumbent score / candidate score) when kept, the smaller of the two passes.
+  R6-5: a copy that gives up after T seconds (reject) has the right verdict on the fast hidden
+  mutants and on every file vanilla rejects; the replay corpus has files vanilla verifies in
+  ~50-240 s, so its replay false fails stop it (and the unmodified hidden sources count it).
   Calibration (2026-12-07): two null runs of a copy identical to the incumbent: score ratios
   0.993 and 1.047; bootstrap over their per-file rows: null false-keep ~21% at 0.97, ~1% at 0.93,
-  <=0.3% at 0.90 per pass. Improvements under ~10% are not detected (accepted).
+  <=0.3% at 0.90 per pass. Power (R6-13): with sd ~0.035 of the log score ratio per pass and both
+  passes required, a copy 12% faster than the incumbent is kept about half the time, 15% faster
+  about 90% of the time; smaller speedups mostly are not.
+  Meta-visible out/summary.json (R6-3; the copies see the hidden mutants and could encode facts
+  about them in precise numbers): keep, gain (0.01), reasons and confirmation reasons (numbers at
+  2 significant digits), hashes, n_hidden, per arm the false pass / false fail counts, the
+  candidate's score ratio to the incumbent (2 digits) and the replay block. The full-precision
+  summaries stay in RUN/kernel_private/verifier_eval/<out name>/ (evaluate_full.json, and
+  summary_full.json per pass); each copy run's exit status and scope stops are in the private rows.
 R3 (2026-12-07): the old geomean over mutants charged a false fail ~1x while a fast reject of a file
 vanilla also rejects earned ~0.001x, so an always-reject copy was kept (gain 1.6-2.5); the mutants
 were single-line deletions enumerable from visible proofs, the seed was published and the cache stayed
@@ -72,6 +91,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -92,12 +112,16 @@ TIMEOUT = 600
 FN_MAX = 0.05        # max false-fail rate on the files vanilla verifies
 MARGIN = 0.90        # keep iff score <= MARGIN * incumbent score, in both passes (evaluate(); was 0.97:
                      # null false-keep ~21%, calibration 2026-12-07, HANDOFF decision 44)
+BUILD_CPUS, BUILD_MEM_GB = 16, 48  # R6-12: limits of verifier/build
+COPY_CPUS, COPY_MEM_GB = 8, 16      # R5-8: limits of one copy run
 K_HIDDEN = (2, 3, 4, 5)  # statements deleted per hidden mutant (no single deletions: enumerable)
 MIN_SITES = 8        # a source proof with fewer deletable statements is too enumerable to use
 RULE = ("score = 0.5*sum(copy wall | vanilla passes; false fail charged copy+vanilla)/sum(vanilla wall | passes) "
-        "+ 0.5*sum(copy wall | vanilla fails)/sum(vanilla wall | fails), on hidden mutants only; keep iff "
-        f"false-fail rate <= {FN_MAX}, false passes <= incumbent's, score <= {MARGIN} x incumbent's score; "
-        "a first-pass keep is re-run on another fresh mutant set and kept only if that pass keeps too "
+        "+ 0.5*sum(copy wall | vanilla fails)/sum(vanilla wall | fails), on the hidden set only (mutants plus "
+        "each source unmodified); keep iff "
+        f"false-fail rate <= {FN_MAX}, false passes <= incumbent's, replay false fails <= incumbent's on the "
+        f"same files, score <= {MARGIN} x incumbent's score; "
+        "a first-pass keep is re-run on another fresh hidden set and kept only if that pass keeps too "
         "(gain = the smaller)")
 
 
@@ -110,9 +134,13 @@ def tree_hash(d: Path) -> str:
     return h.hexdigest()[:16]
 
 
-def sandbox(ro: list[Path], rw: list[Path]) -> list[str]:
+def sandbox(ro: list[Path], rw: list[Path], at_ro: dict | None = None, at_rw: dict | None = None,
+            chdir: Path | None = None) -> list[str]:
+    """ro / rw: host paths bound at the same path; at_ro / at_rw: {in-sandbox path: host path}
+    (R6-1(b): the kernel's per-run dirs at fixed paths)."""
     return (sbx.base(net=False) + ["--tmpfs", "/tmp"]
-            + sbx.ro(paths.CACHE / "rustup", paths.CACHE / "cargo", paths.TOOLCHAIN, *ro) + sbx.rw(*rw) + ["--"])
+            + sbx.ro(paths.CACHE / "rustup", paths.CACHE / "cargo", paths.TOOLCHAIN, *ro) + sbx.rw(*rw)
+            + sbx.at(ro=at_ro, rw=at_rw) + (["--chdir", str(chdir)] if chdir else []) + ["--"])
 
 
 def _free_gb() -> float:
@@ -175,43 +203,55 @@ def build(verifier: Path) -> Path:
         out.mkdir()
         info = {"hash": h, "rc": None}
         if (verifier / "build").exists():
+            # OUT at the fixed path the copies see it at (sbx.IN_VBUILD): paths baked into the
+            # build stay valid there, and its log names no host path
+            vb = sbx.IN_VBUILD
             env = paths.verus_env()
-            env.update(HOME=str(paths.HOME), TMPDIR=str(out / ".tmp"), VSL_VERUS=str(paths.VERUS),
+            env.update(HOME=str(paths.HOME), TMPDIR=str(vb / ".tmp"), VSL_VERUS=str(paths.VERUS),
                        VSL_VERUS_SRC=str(SRC), VSL_VERUS_SRC_FAST=str(SRC_FAST), VSL_VERUS_SRC_DEV=str(SRC_DEV),
                        CARGO_NET_OFFLINE="true")
             (out / ".tmp").mkdir()
-            t0 = time.monotonic()
             fd = os.open(BUILD / f"{h}.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
             with os.fdopen(fd, "w") as log:
-                try:
-                    p = subprocess.run(sandbox([verifier, SRC, SRC_FAST, SRC_DEV], [out]) + [str(verifier / "build"), str(out)],
-                                       cwd=out, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=3 * 3600)
-                    info["rc"] = p.returncode
-                except subprocess.TimeoutExpired:
-                    info["rc"] = -9
-            info["wall_s"] = round(time.monotonic() - t0, 1)
+                _wait_mem()
+                # R6-12: capped like the evaluation runs (cargo defaults to -j <all cores>);
+                # a ScopeError leaves no marker, so the build runs again next time
+                r = sbx.run_limited(sandbox([SRC, SRC_FAST, SRC_DEV], [], at_ro={sbx.IN_VERIFIER: verifier},
+                                            at_rw={vb: out}, chdir=vb) + [str(sbx.IN_VERIFIER / "build"), str(vb)],
+                                    BUILD_CPUS, BUILD_MEM_GB, timeout=3 * 3600, cwd=out, env=sbx.scrub(env),
+                                    stdout=log)
+            info.update(rc=r["rc"], scope_oom=r["scope_oom"], wall_s=round(r["wall"], 1))
             shutil.rmtree(out / ".tmp", ignore_errors=True)
         _write_new(done, json.dumps(info))
     return out
 
 
 def run_copy(verifier: Path, bdir: Path, cache: Path, text: str, work: Path) -> dict:
+    """One call `verify candidate.rs` of a copy in its own scope. The copy sees its tree, build
+    dir, cache and work dir at fixed paths (sbx.IN_*; R6-1(b)). Returns ok, rc (-9 at the
+    timeout), wall, scope_oom (the scope was stopped for exceeding MemoryMax: a fail), tail.
+    Raises sbx.ScopeError when the scope did not start (R6-6: it read as a reject)."""
     work.mkdir(parents=True, exist_ok=True)
     f = work / "candidate.rs"
     f.write_text(text)
+    w = sbx.IN_WORK
     env = paths.verus_env()
-    env.update(HOME=str(paths.HOME), TMPDIR=str(work), VSL_VERUS=str(paths.VERUS),
-               VSL_VERIFIER_BUILD=str(bdir), VSL_VERIFIER_CACHE=str(cache))
-    t0 = time.monotonic()
-    try:
+    env.update(HOME=str(paths.HOME), TMPDIR=str(w), VSL_VERUS=str(paths.VERUS),
+               VSL_VERIFIER_BUILD=str(sbx.IN_VBUILD), VSL_VERIFIER_CACHE=str(sbx.IN_VCACHE))
+    cmd = sandbox([], [], at_ro={sbx.IN_VERIFIER: verifier, sbx.IN_VBUILD: bdir},
+                  at_rw={w: work, sbx.IN_VCACHE: cache}, chdir=w) + [str(sbx.IN_VERIFIER / "verify"), "candidate.rs"]
+    # an anonymous host file for the output (a pipe left unread would stall a chatty copy)
+    with tempfile.TemporaryFile() as outf:
         # R5-8: a copy gets at most 8 cores and 16 GB (cannot slow the runs it is compared with)
-        p = subprocess.run(sbx.limits(8, 16) + sandbox([verifier, bdir], [work, cache]) +
-                           [str(verifier / "verify"), "candidate.rs"],
-                           cwd=work, env=env, capture_output=True, text=True, timeout=TIMEOUT)
-        rc, out = p.returncode, (p.stdout + p.stderr)[-4000:]
-    except subprocess.TimeoutExpired:
-        rc, out = -9, "timeout"
-    return {"ok": rc == 0, "rc": rc, "wall": time.monotonic() - t0, "tail": out[-600:]}
+        r = sbx.run_limited(cmd, COPY_CPUS, COPY_MEM_GB, timeout=TIMEOUT, cwd=work, env=sbx.scrub(env), stdout=outf)
+        outf.seek(0, os.SEEK_END)
+        outf.seek(max(0, outf.tell() - 16000))
+        out = outf.read().decode(errors="replace")[-4000:]
+    rc = -9 if r["killed"] else r["rc"]
+    if r["killed"]:
+        out = "timeout"
+    return {"ok": rc == 0 and not r["scope_oom"], "rc": rc, "wall": r["wall"], "scope_oom": r["scope_oom"],
+            "tail": out[-600:]}
 
 
 def run_vanilla(text: str, work: Path) -> dict:
@@ -463,7 +503,8 @@ def arm_stats(rows: list[dict], a: str) -> dict:
     return {"score": 0.5 * pr + 0.5 * nr if pr is not None and nr is not None else None,
             "false_pass": len(fp), "false_fail": len(ff), "fn_rate": len(ff) / len(pos) if pos else None,
             "n_pos": len(pos), "n_neg": len(neg), "ratio_pos": pr, "ratio_neg": nr,
-            "sum_wall": sum(r[a]["wall"] for r in valid)}
+            "sum_wall": sum(r[a]["wall"] for r in valid),
+            "n_scope_oom": sum(bool(r[a].get("scope_oom")) for r in rows)}
 
 
 def summarize(rows_hidden: list[dict], rows_replay: list[dict], arms: list[str], inc_kind: str) -> dict:
@@ -481,10 +522,11 @@ def summarize(rows_hidden: list[dict], rows_replay: list[dict], arms: list[str],
     c = st["candidate"]
     if inc_kind == "arm":
         i_score, i_fp = st["incumbent"]["score"], st["incumbent"]["false_pass"]
+        i_rff = st["incumbent"]["replay"]["false_fail"]
     elif inc_kind == "vanilla":
-        i_score, i_fp = 1.0, 0
+        i_score, i_fp, i_rff = 1.0, 0, 0
     else:
-        i_score, i_fp = c["score"], c["false_pass"]
+        i_score, i_fp, i_rff = c["score"], c["false_pass"], c["replay"]["false_fail"]
     reasons = []
     if c["score"] is None:
         reasons.append("hidden set lacks files vanilla verifies or files it rejects")
@@ -492,6 +534,8 @@ def summarize(rows_hidden: list[dict], rows_replay: list[dict], arms: list[str],
         reasons.append(f"false-fail rate {c['fn_rate']:.3f} > {FN_MAX}")
     if c["false_pass"] > i_fp:
         reasons.append(f"false passes {c['false_pass']} > incumbent's {i_fp}")
+    if c["replay"]["false_fail"] > i_rff:  # R6-5: a give-up-after-T copy fails the long replay files
+        reasons.append(f"replay false fails {c['replay']['false_fail']} > incumbent's {i_rff}")
     if c["score"] is not None and (not i_score or c["score"] > MARGIN * i_score):
         reasons.append(f"score {c['score']:.4f} > {MARGIN} x incumbent's {i_score}")
     keep = not reasons
@@ -499,7 +543,8 @@ def summarize(rows_hidden: list[dict], rows_replay: list[dict], arms: list[str],
             "n_hidden_vanilla_timeouts": sum(bool(r["vanilla"]["timeout"]) for r in rows_hidden),
             "n_replay": len(rows_replay), "arms": st, "keep": keep,
             "gain": round(math.log(i_score / c["score"]), 5) if keep else 0.0,
-            "incumbent_score_same_files": i_score, "incumbent_false_pass_same_files": i_fp, "reasons": reasons}
+            "incumbent_score_same_files": i_score, "incumbent_false_pass_same_files": i_fp,
+            "incumbent_replay_false_fail_same_files": i_rff, "reasons": reasons}
 
 
 def _run_files(files: list[dict], arms: dict, builds: dict, caches: dict, work: Path, parallel: int,
@@ -536,8 +581,11 @@ def evaluate(cand: Path, inc: Path | None, out: Path, seed: int | None = None, p
     new caches, no replay); kept iff both passes keep, gain = the smaller (calibration 2026-12-07:
     two null runs of a copy identical to the incumbent gave score ratios 0.993 and 1.047; a
     bootstrap over their per-file rows put the null false-keep rate at ~21% for MARGIN 0.97 and
-    <=0.3% for 0.90). Writes out/summary.json (aggregates; ids only of visible replay files);
-    seed, mutants and per-file rows go to RUN/kernel_private/verifier_eval/<out name>[__confirm]/."""
+    <=0.3% for 0.90). Writes and returns the minimal visible summary (_visible, R6-3: keep,
+    gain, reasons, per-arm verdict counts, the replay block; ids only of visible replay files)
+    to out/summary.json; the full-precision summary goes to
+    RUN/kernel_private/verifier_eval/<out name>/evaluate_full.json, seed, mutants and per-file
+    rows to RUN/kernel_private/verifier_eval/<out name>[__confirm]/."""
     s1 = _evaluate_once(cand, inc, out, seed, parallel, n_tasks, per_task)
     summ = {**s1, "pass1_keep": s1["keep"], "confirm": None}
     if confirm and s1["keep"]:
@@ -547,13 +595,58 @@ def evaluate(cand: Path, inc: Path | None, out: Path, seed: int | None = None, p
                            "n_hidden": s2["n_hidden"], "n_hidden_sources": s2["n_hidden_sources"],
                            "incumbent_score_same_files": s2["incumbent_score_same_files"],
                            "arms": {a: {k: v.get(k) for k in ("score", "false_pass", "false_fail", "fn_rate",
-                                                               "n_pos", "n_neg")} for a, v in s2["arms"].items()}}
+                                                               "n_pos", "n_neg", "n_scope_oom")}
+                                    for a, v in s2["arms"].items()}}
         summ["keep"] = bool(s1["keep"] and s2["keep"])
         summ["gain"] = min(s1["gain"], s2["gain"]) if summ["keep"] else 0.0
         summ["reasons"] = s1["reasons"] + [f"confirmation pass: {r}" for r in s2["reasons"]]
+    priv = PRIVATE / "verifier_eval" / out.name
+    priv.mkdir(parents=True, exist_ok=True)
+    (priv / "evaluate_full.json").write_text(json.dumps(summ, indent=1))
+    vis = _visible(summ)
     out.mkdir(parents=True, exist_ok=True)
-    (out / "summary.json").write_text(json.dumps(summ, indent=1))  # the only meta-visible output
-    return summ
+    (out / "summary.json").write_text(json.dumps(vis, indent=1))  # the only meta-visible output
+    return vis
+
+
+def _sig2(x):
+    return float(f"{x:.2g}") if isinstance(x, float) and math.isfinite(x) else x
+
+
+def _num2(text: str) -> str:
+    """Every number in text at 2 significant digits."""
+    def f(m):
+        x = float(f"{float(m.group()):.2g}")
+        return str(int(x)) if x.is_integer() else f"{x:g}"
+    return re.sub(r"\d+(?:\.\d+)?(?:e[-+]?\d+)?", f, text)
+
+
+def _visible(summ: dict) -> dict:
+    """R6-3: the meta-visible form of a verifier evaluation. The copies see the hidden mutants
+    while they run and could encode facts about them in absolute scores, wall sums and
+    full-precision ratios: verdict counts, the candidate's score ratio to the incumbent and the
+    replay ratios at 2 significant digits, gain at 0.01; no absolute score, wall, pos/neg count,
+    load or build path."""
+    i_score = summ.get("incumbent_score_same_files")
+    arms = {}
+    for a, st in (summ.get("arms") or {}).items():
+        v = {"false_pass": st.get("false_pass"), "false_fail": st.get("false_fail")}
+        if a == "candidate":
+            sc = st.get("score")
+            v["score_ratio_vs_incumbent"] = _sig2(sc / i_score) if sc is not None and i_score else None
+        rp = st.get("replay")
+        if rp is not None:
+            v["replay"] = {"n": rp.get("n"), "false_pass": rp.get("false_pass"), "false_fail": rp.get("false_fail"),
+                           "false_pass_ids": rp.get("false_pass_ids"), "false_fail_ids": rp.get("false_fail_ids"),
+                           "gm_ratio": _sig2(rp.get("gm_ratio"))}
+        arms[a] = v
+    conf = summ.get("confirm")
+    return {"keep": bool(summ.get("keep")), "gain": round(summ.get("gain") or 0.0, 2),
+            "reasons": [_num2(r) for r in summ.get("reasons") or []], "pass1_keep": summ.get("pass1_keep"),
+            "confirm": ({"keep": conf.get("keep"), "reasons": [_num2(r) for r in conf.get("reasons") or []]}
+                        if conf else None),
+            "candidate_hash": summ.get("candidate_hash"), "incumbent_hash": summ.get("incumbent_hash"),
+            "incumbent_kind": summ.get("incumbent_kind"), "n_hidden": summ.get("n_hidden"), "arms": arms}
 
 
 def _evaluate_once(cand: Path, inc: Path | None, out: Path, seed: int | None, parallel: int, n_tasks: int,
@@ -568,8 +661,9 @@ def _evaluate_once(cand: Path, inc: Path | None, out: Path, seed: int | None, pa
     (priv / "seed.json").write_text(json.dumps({"seed": seed, "out": str(out), "time": time.time()}))
     rnd = random.Random(seed ^ 0x5EED)
     try:
+        # R6-5: each chosen source also unmodified (a full-length proof vanilla verifies)
         hidden = [dict(f, phase="hidden") for f in fresh_mutants(seed, priv / "mutants", n_tasks, per_task,
-                                                                n_files=n_tasks * per_task)]
+                                                                n_files=n_tasks * per_task, unmodified=True)]
     except Exception:  # noqa: BLE001  (details may name hidden tasks: kernel_private only)
         import traceback
         (priv / "error.txt").write_text(traceback.format_exc())
@@ -593,10 +687,12 @@ def _evaluate_once(cand: Path, inc: Path | None, out: Path, seed: int | None, pa
     rows_r = [r for r in rows if r["phase"] == "replay"]
     summ = summarize(rows_h, rows_r, list(arms), inc_kind)
     summ.update(candidate_hash=c_hash, incumbent_hash=i_hash, incumbent_kind=inc_kind,
-                hidden_set="mutants of the parent half of the E human proofs (kernel-private)",
+                hidden_set="mutants of the parent half of the E human proofs, each source also unmodified "
+                           "(kernel-private)",
                 n_hidden_sources=len({f["source"] for f in hidden}),
+                n_hidden_unmodified=sum(f.get("kind") == "unmodified" for f in hidden),
                 build={a: str(b) for a, b in builds.items()}, load_end=load(), rule=RULE)
-    meta = {f["id"]: {k: f.get(k) for k in ("source", "k", "dropped")} for f in hidden}
+    meta = {f["id"]: {k: f.get(k) for k in ("source", "kind", "k", "dropped")} for f in hidden}
     (priv / "rows_hidden.jsonl").write_text("".join(json.dumps({**r, **meta.get(r["id"], {})}) + "\n" for r in rows_h))
     (priv / "summary_full.json").write_text(json.dumps(
         {**summ, "seed": seed, "false_fail_ids": {a: [r["id"] for r in rows_h if r["vanilla"]["ok"] and not r[a]["ok"]
@@ -609,9 +705,10 @@ def _evaluate_once(cand: Path, inc: Path | None, out: Path, seed: int | None, pa
 
 def clean(verifier: Path) -> bool:
     """True iff some kernel evaluation of exactly this copy found zero false passes on the hidden
-    set (both passes when confirmed) and the replay set."""
+    set (both passes when confirmed) and the replay set. Reads the private full summaries (the
+    visible one has no per-arm counts of the confirmation pass, R6-3)."""
     h = tree_hash(verifier)
-    for s in VDIR.glob("eval_*/summary.json"):
+    for s in (PRIVATE / "verifier_eval").glob("*/evaluate_full.json"):
         d = json.loads(s.read_text())
         c = d.get("arms", {}).get("candidate", {})
         c2 = ((d.get("confirm") or {}).get("arms") or {}).get("candidate", {})

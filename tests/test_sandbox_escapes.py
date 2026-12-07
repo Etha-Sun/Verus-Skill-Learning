@@ -6,6 +6,8 @@ Each sandbox of the study (meta-agent, pruner, verifier copy, solver episode / h
 must not reach the user's systemd bus (/run/user), container sockets, host processes
 through /proc, the run directory, or Claude Code's other sessions; the ones without
 network must not reach the network. Files handed back from a sandbox must be plain files.
+R6-6 (2026-12-07): the scope wrapper caps memory, a scope that does not start raises ScopeError,
+and a sandboxed program cannot fake that.
 """
 from __future__ import annotations
 
@@ -97,6 +99,47 @@ def test_episode_and_hook_sandbox():
         shutil.rmtree(d)
 
 
+def _limited(cmd: list[str], mem_gb: float = 1.0) -> dict:
+    return sbx.run_limited(cmd, 1, mem_gb, timeout=60, cwd="/", env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                           stdout=subprocess.DEVNULL)
+
+
+def test_limits_cap_memory():
+    """A 400 MB allocation under MemoryMax=100M stops the scope (reported as scope_oom); 20 MB runs."""
+    r = _limited(["python3", "-c", "b = bytearray(400 << 20); import time; time.sleep(30)"], mem_gb=0.1)
+    assert r["scope_oom"] and r["rc"] != 0 and not r["killed"] and r["wall"] < 25, r
+    r = _limited(["python3", "-c", "b = bytearray(20 << 20)"], mem_gb=0.1)
+    assert r["rc"] == 0 and not r["scope_oom"] and not r["killed"], r
+    r = _limited(["sh", "-c", "exit 3"])
+    assert r["rc"] == 3 and not r["scope_oom"], r
+
+
+def test_preflight_and_scope_errors():
+    """preflight passes on this host; with no user bus (XDG_RUNTIME_DIR an empty dir) preflight and
+    run_limited raise ScopeError; a sandboxed program that writes systemd-run's error text to
+    stderr, or to bwrap's stderr through /proc/1/fd/2, is a failing command, not a ScopeError."""
+    sbx.preflight()
+    d = _dirs()
+    try:
+        old = sbx.RUNTIME_DIR
+        sbx.RUNTIME_DIR = str(d / "scratch")
+        try:
+            for f in (sbx.preflight, lambda: _limited(["true"])):
+                try:
+                    f()
+                    raise AssertionError("no ScopeError")
+                except sbx.ScopeError:
+                    pass
+        finally:
+            sbx.RUNTIME_DIR = old
+        fake = "echo 'Failed to connect to bus: No such file or directory' >&2; " \
+               "echo 'Failed to start transient scope unit' > /proc/1/fd/2; exit 1"
+        r = _limited(se.sandbox(d / "state", d / "work") + ["sh", "-c", fake])
+        assert r["rc"] == 1 and not r["scope_oom"], r
+    finally:
+        shutil.rmtree(d)
+
+
 def test_read_regular_refuses_links_and_fifos():
     d = Path(tempfile.mkdtemp())
     try:
@@ -118,7 +161,7 @@ if __name__ == "__main__":
             try:
                 f()
                 print("ok  ", n)
-            except AssertionError as e:
+            except (AssertionError, sbx.ScopeError) as e:
                 fails += 1
                 print("FAIL", n, e)
     sys.exit(1 if fails else 0)
