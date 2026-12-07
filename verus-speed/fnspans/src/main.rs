@@ -18,7 +18,7 @@ fn attrs(a: &[Attribute]) -> Vec<String> {
     a.iter().map(|x| x.to_token_stream().to_string()).collect()
 }
 
-fn record(out: &mut Vec<Value>, a: &[Attribute], sig: &Signature, block: &Block, in_verus: bool) {
+fn record(out: &mut Vec<Value>, a: &[Attribute], sig: &Signature, block: &Block, in_verus: bool, self_ty: Option<String>) {
     let mode = match &sig.mode {
         FnMode::Spec(_) | FnMode::SpecChecked(_) => "spec",
         FnMode::Proof(_) | FnMode::ProofAxiom(_) => "proof",
@@ -35,17 +35,21 @@ fn record(out: &mut Vec<Value>, a: &[Attribute], sig: &Signature, block: &Block,
         "item_start": pos(start),
         "body_start": pos(block.span().start()),
         "body_end": pos(block.span().end()),
+        "self_ty": self_ty,
     }));
 }
 
 fn visit(items: &[Item], in_verus: bool, out: &mut Vec<Value>) {
     for item in items {
         match item {
-            Item::Fn(f) => record(out, &f.attrs, &f.sig, &f.block, in_verus),
+            Item::Fn(f) => record(out, &f.attrs, &f.sig, &f.block, in_verus, None),
             Item::Impl(i) => {
+                // Inherent impls give the type path used by `hide(Type::f)`; trait impls are marked.
+                let ty = if i.trait_.is_some() { format!("<trait> {}", i.self_ty.to_token_stream()) }
+                         else { i.self_ty.to_token_stream().to_string() };
                 for ii in &i.items {
                     if let ImplItem::Fn(f) = ii {
-                        record(out, &f.attrs, &f.sig, &f.block, in_verus);
+                        record(out, &f.attrs, &f.sig, &f.block, in_verus, Some(ty.clone()));
                     }
                 }
             }
@@ -53,7 +57,7 @@ fn visit(items: &[Item], in_verus: bool, out: &mut Vec<Value>) {
                 for ti in &t.items {
                     if let TraitItem::Fn(f) = ti {
                         if let Some(b) = &f.default {
-                            record(out, &f.attrs, &f.sig, b, in_verus);
+                            record(out, &f.attrs, &f.sig, b, in_verus, Some(format!("<trait-def> {}", t.ident)));
                         }
                     }
                 }

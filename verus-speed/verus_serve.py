@@ -41,7 +41,8 @@ def verus_env(extra: dict | None = None) -> dict:
 
 
 class Worker:
-    def __init__(self, command: list[str], env: dict):
+    def __init__(self, command: list[str], env: dict, err_sentinel: bool = False):
+        self.err_sentinel = err_sentinel  # server also ends stderr with SENTINEL (newer builds)
         self.command, self.env = command, env
         self.proc: subprocess.Popen | None = None
         self.served = 0
@@ -93,10 +94,28 @@ class Worker:
                     j = buf.find(b"\n", i)
                     rc = json.loads(buf[i + len(sentinel):j])["rc"]
                     del buf[i:j + 1]
-            # stderr written just before the sentinel may still be in flight
-            for key, _ in sel.select(timeout=0.02):
-                if key.fd != out_fd:
-                    fds[key.fd] += os.read(key.fd, 1 << 16)
+            err_fd = next(fd for fd in fds if fd != out_fd)
+            if self.err_sentinel:
+                # read stderr exactly up to its own sentinel (no fixed wait)
+                while True:
+                    eb = fds[err_fd]
+                    k = eb.find(sentinel)
+                    if k >= 0 and eb.find(b"\n", k) >= 0:
+                        del eb[k:eb.find(b"\n", k) + 1]
+                        break
+                    left = timeout - (time.monotonic() - t0)
+                    if left <= 0:
+                        break
+                    if sel.select(timeout=min(left, 1.0)):
+                        chunk = os.read(err_fd, 1 << 16)
+                        if not chunk:
+                            break
+                        fds[err_fd] += chunk
+            else:
+                # stderr written just before the sentinel may still be in flight
+                for key, _ in sel.select(timeout=0.02):
+                    if key.fd != out_fd:
+                        fds[key.fd] += os.read(key.fd, 1 << 16)
         finally:
             sel.close()
         self.served += 1
@@ -113,7 +132,7 @@ class Pool:
     """`command` starts rust_verify, e.g. ["rustup", "run", "1.88.0", ".../rust_verify"]."""
 
     def __init__(self, command: list[str], size: int = 8, env: dict | None = None, cache: bool = False,
-                 max_requests_per_worker: int = 500):
+                 max_requests_per_worker: int = 500, err_sentinel: bool = False):
         # glibc gives each thread its own malloc arena; in a process that lives for
         # hundreds of requests the arenas fragment and RSS grows by 14-24 MB per
         # request after ~500 requests (21.8 GB after 2000). Two arenas keep it at
@@ -121,7 +140,7 @@ class Pool:
         self.command, self.env = command, verus_env({"MALLOC_ARENA_MAX": "2", **(env or {})})
         self.free: queue.Queue[Worker] = queue.Queue()
         for _ in range(size):
-            self.free.put(Worker(command, self.env))
+            self.free.put(Worker(command, self.env, err_sentinel))
         self.cache_on = cache
         self.cache: dict[str, dict] = {}
         self.lock = threading.Lock()
