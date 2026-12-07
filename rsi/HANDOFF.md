@@ -127,7 +127,10 @@
     - 网络白名单收窄到 api.anthropic.com、console.anthropic.com、platform.claude.com。
 34. **digest 不再给 solver 解出的答案，也不再附带回放语料**（R4 F5）：元 agent 只看到解出 episode 的统计和 run_verus 的退出码。这样就切断了“把 E 答案编码后藏进配置，由 check 解码写回 candidate.rs”这条通道的来源。wrapper 另外记录每次检查前后文件的哈希（sha_after），结果里有 `wrapper_calls_file_rewritten` 计数（日志 agent 可写，只作诊断）。
     - 剩余风险：元 agent 看过的 L 人写证明仍可能被编码后带进配置。
-    - 对策：报告任何数字之前，在宿主上对全部 episode 的最终 candidate 和 snap 用 L/E 人写证明特征行做一次事后扫描，只统计跨任务命中；这件事列为待办。
+    - 对策：`rsi/kernel/candidate_audit.py` 在宿主上扫描全部 episode 的最终 candidate 和 snap，用的是其他 E/L 任务的人写证明特征行，只统计跨任务命中。
+      - 首次在阶段 0 的 52 个 episode 上跑：G0 有 44/46 个 episode 有命中，平均 13 条/episode，而且全部来自同一项目。这些都是 `assert(self.endpoints_queue_wf());` 这类 solver 自己也会写的通用行。
+      - 所以这项审计只做差分：以 G0 为参照，看命中率和参照没出现过的特征行数。明显高于参照的配置，再人工逐条看命中。
+      - 每次报告组间数字之前都要跑一次。
 35. **学到的 skill 不得逐字包含 E/L 人写证明行**（R4 F11）：leak_check 默认 `allow_l=False`，对应红线“solver 不接触任何人写证明”的字面意思。
 36. **任何脚本都不读 H 人写证明，包括为泄漏检查生成特征行**：我曾想从 H 证明提取特征行扩大 leak_check，这个操作被安全分类器拒绝。我接受这个判断，已撤回 `h_needles`，leak_test 也不再用 H 特征行。H 的防护靠三层：沙箱看不到 H 路径、按路径的禁读扫描、网络和外传拦截（决定 33）。不靠内容匹配。
 37. **剪枝器和验证器的 keep 规则改为配对、在隐藏集上判定**（R4 F2/F3/F4/F9，由 subagent 实现）：
