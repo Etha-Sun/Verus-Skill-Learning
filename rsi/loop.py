@@ -111,6 +111,37 @@ def init() -> None:
                                     "improver_scores": {}, "next_version": 1})
 
 
+def make_baseline(ep_dir: Path, cfg: Path) -> dict:
+    """RUN/baseline.json from the stage-0 baseline episodes (script, no LLM): the learning
+    incumbent of round 1 and the reference for the curves. Refuses if any episode of E x rep0
+    or screen x rep1 is missing or has infra_error (they would bias the paired comparisons)."""
+    s = tasks.splits()
+    screen = jload(RUN / "screen.json")["screen"]
+    want = [(t, 0) for t in s["E"]] + [(t, 1) for t in screen]
+    got = {}
+    for rj in ep_dir.glob("*/result.json"):
+        r = json.loads(sbx.read_regular(rj) or "{}")
+        if r.get("task_id"):
+            got[(r["task_id"], r["repeat"])] = r
+    bad = [k for k in want if k not in got or got[k].get("infra_error")]
+    if bad:
+        raise SystemExit(f"baseline incomplete: {len(bad)} of {len(want)} missing or infra_error: {bad[:5]}")
+    solved = lambda rs: sum(bool(r.get("solved")) for r in rs)
+    rep0 = [got[(t, 0)] for t in s["E"]]
+    scr0 = [got[(t, 0)] for t in screen]
+    scr1 = [got[(t, 1)] for t in screen]
+    b = {"dir": str(ep_dir.relative_to(RUN)), "config": str(cfg.relative_to(RUN)),
+         "n_episodes": len(want), "kernel_hashes": sorted({str(got[k].get("kernel_hash")) for k in want}),
+         "solved_E_rep0": [solved(rep0), len(rep0)], "solved_screen_rep0": [solved(scr0), len(scr0)],
+         "solved_screen_rep1": [solved(scr1), len(scr1)],
+         "screen_rep0_rep1_same_outcome": sum(bool(a.get("solved")) == bool(c.get("solved"))
+                                             for a, c in zip(scr0, scr1)),
+         "superopt_seed": {k: v for k, v in incumbent_superopt().items() if k != "per_task"},
+         "judge_hash": se.judge_hash(), "t": time.strftime("%Y-%m-%dT%H:%M")}
+    jdump(RUN / "baseline.json", b)
+    return b
+
+
 def ls() -> dict:
     return jload(RUN / "loop_state.json")
 
@@ -688,15 +719,19 @@ def select_screen() -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["init", "run", "status", "brief", "screen", "corpus"])
+    ap.add_argument("cmd", choices=["init", "run", "status", "brief", "screen", "corpus", "baseline"])
     ap.add_argument("--rounds", type=int, default=10 ** 6)
     ap.add_argument("--text")
     ap.add_argument("--source", default="outer engineer")
+    ap.add_argument("--dir", type=Path, help="baseline: episode dir")
+    ap.add_argument("--config", type=Path, help="baseline: config dir")
     a = ap.parse_args()
     if a.cmd == "brief":
         brief_update(Path(a.text).read_text() if a.text and Path(a.text).exists() else a.text, a.source)
     elif a.cmd == "screen":
         select_screen()
+    elif a.cmd == "baseline":
+        print(json.dumps(make_baseline(a.dir.resolve(), a.config.resolve()), indent=1))
     elif a.cmd == "corpus":
         # verifier replay corpus from the baseline episodes (fixed once)
         print(len(ve.replay_corpus([RUN / jload(RUN / "baseline.json")["dir"]])), "files")
