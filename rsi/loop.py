@@ -153,6 +153,14 @@ def check_frozen(fp: dict) -> None:
     fr = jload(FREEZE)
     if not fr:
         return
+    # R6 fix check L-6(b): the keep rule and the vanilla binaries are part of the frozen judge
+    import hashlib
+    if fr.get("keep_rule") and jload(SUPEROPT_KEEP_RULE) != fr["keep_rule"]:
+        sys.exit("superopt_keep_rule.json differs from the freeze record")
+    for k, pth in (("verus", paths.VERUS), ("z3", paths.Z3)):
+        want_b = (fr.get("binaries") or {}).get(k)
+        if want_b and hashlib.sha256(Path(pth).read_bytes()).hexdigest() != want_b:
+            sys.exit(f"vanilla {k} binary differs from the freeze record")
     want = (fr.get("code") or {}).get("files") or {}
     have = fp.get("files") or {}
     if have == want:
@@ -788,11 +796,17 @@ def merge(r: int, rec: dict, objs: list[str]) -> list[str]:
             jdump(RUN / "learning_incumbent.json", {"config": ev["learning"]["config"], "round": r, "arm": rec["arm"],
                                                     "eval": ev["learning"].get("stage_ab")})
         if "verifier" in objs:
-            c = ev["verifier"]["candidate"]
-            jdump(RUN / "verifier_incumbent.json", {"hash": ev["verifier"]["hash"], "score": c.get("score"),
+            # R6 fix check L-4: the visible summary has no absolute score since R6-3; the score
+            # comes from the private full summary, shown (CONTEXT.md, records) at 2 significant digits
+            full = jload(RUN / "kernel_private" / "verifier_eval" / Path(ev["verifier"]["eval_dir"]).name
+                         / "evaluate_full.json") or {}
+            c = ((full.get("arms") or {}).get("candidate")) or ev["verifier"]["candidate"]
+            jdump(RUN / "kernel_private" / "verifier_incumbent_full.json", {"hash": ev["verifier"]["hash"], "candidate": c})
+            sc = c.get("score")
+            jdump(RUN / "verifier_incumbent.json", {"hash": ev["verifier"]["hash"],
+                                                     "score": float(f"{sc:.2g}") if sc else None,
                                                      "eval_dir": ev["verifier"]["eval_dir"],
-                                                     "false_pass": c.get("false_pass"),
-                                                     "false_fail": c.get("false_fail"), "fn_rate": c.get("fn_rate")})
+                                                     "false_pass": c.get("false_pass"), "false_fail": c.get("false_fail")})
     if not rec.get("problems"):
         new = sbx.read_regular(wt / "notes/NOTES.md")
         if new is not None:

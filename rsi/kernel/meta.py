@@ -239,14 +239,20 @@ ERR_PAT = re.compile(r"(No such file or directory|Permission denied|cannot acces
                      r"ENOENT|EACCES|not found)", re.I)
 # R6-1: `claude` or CLAUDE_CONFIG_DIR= in command position only (start, after ; & | ( ` $( or env
 # assignments), not inside a grep pattern or an echo
-_CMD_POS = r"(?:^|[;&|(`]|\$\()\s*(?:(?:env|export|exec|nohup|timeout\s+\S+)\s+)*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*"
-NESTED_UNSCANNED_PAT = re.compile(_CMD_POS + r"(?:claude\b[^\n;|&]*--no-session-persistence|(?:export\s+)?CLAUDE_CONFIG_DIR=)",
-                                  re.I | re.M)
+# R6 fix check L-1: also `bash -c "claude ..."` and a claude binary called by its path
+_CMD_POS = (r"(?:^|[;&|(`]|\$\(|\b(?:ba|z|da)?sh\s+-\w*c\s+[\"'])\s*"
+            r"(?:(?:env|export|exec|nohup|timeout\s+\S+)\s+)*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*")
+NESTED_UNSCANNED_PAT = re.compile(_CMD_POS + r"(?:(?:\S*/)?claude\b[^\n;|&]*--no-session-persistence"
+                                  r"|(?:export\s+)?CLAUDE_CONFIG_DIR=)", re.I | re.M)
 # R6-1: tool results of plain readers show file contents, not what the command accessed: logs and
 # earlier transcripts legitimately contain error lines that name private paths. Their inputs are
 # still scanned. Anything with command substitution, eval, chaining or a non-reader is scanned.
-READERS = {"cat", "head", "tail", "less", "more", "grep", "egrep", "fgrep", "rg", "sed", "awk", "jq", "wc",
+# no awk / sed: awk system() and sed's `e` command run commands (R6 fix check L-1)
+READERS = {"cat", "head", "tail", "less", "more", "grep", "egrep", "fgrep", "rg", "jq", "wc",
            "sort", "uniq", "cut", "diff", "tr", "column", "nl", "zcat", "python3 -m json.tool"}
+# arguments of a plain reader must be plain words: a path assembled from quotes split mid-word,
+# braces or backslashes is not a plain read (R6 fix check L-1)
+_PLAIN_ARG = re.compile(r"""^(?:[\w./~$:=@%+,^*?\[\]-]+|'[^']*'|"[^"$`\\]*")$""")
 RESULT_SKIP_TOOLS = {"Read", "Grep", "Glob", "NotebookRead", "TodoWrite", "Write", "Edit", "MultiEdit"}
 
 
@@ -254,7 +260,14 @@ def _plain_reader(cmd: str) -> bool:
     if re.search(r"\$\(|`|\beval\b|;|&&|\|\||>|<\(|\bbash\b|\bsh\b|\bsource\b|\bxargs\b", cmd):
         return False
     segs = [x.strip() for x in cmd.split("|")]
-    return all(x and (x.split()[0] in READERS or x.startswith("python3 -m json.tool")) for x in segs)
+    if not all(x and (x.split()[0] in READERS or x.startswith("python3 -m json.tool")) for x in segs):
+        return False
+    import shlex
+    try:  # posix=False keeps quotes on the tokens, so a word assembled from quoted parts shows
+        toks = [t for x in segs for t in shlex.split(x, posix=False)]
+    except ValueError:
+        return False
+    return all(_PLAIN_ARG.match(t) for t in toks)
 
 
 def _err_hit(line: str):

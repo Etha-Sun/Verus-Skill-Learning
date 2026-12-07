@@ -159,3 +159,17 @@
 | R6-13 | 次要 | “低于约 10% 看不出来”偏乐观 | 改为“提速 12% 约一半能保留，15% 约九成” |
 | R6-14 | 次要 | 嵌套 claude 的检测可以绕过 | 写明只是纵深防御；真正的屏障是挂载和网络白名单 |
 | R6-15 | 次要 | 只换验证器的路径白跑一次约 1.5 小时的 L 评测 | 这条路径不再跑 L 评测 |
+
+### R6 修复的定向复核（2026-12-07 22:15–22:30，1 个审核者；按决定 45 的收敛规则，只有判定正确性和红线问题才阻止冻结）
+
+原文：`RUN/audit/R6_fixcheck_raw.md`；提示：`RUN/audit/R6_fixcheck_prompt.md`。审核对象是 HEAD 8fe7554。结论：可以冻结，没有阻断问题，7 条待办。
+
+| id | 问题 | 处理 |
+|---|---|---|
+| L-1 | 扫描相对 7d440c8 有回退：纯读命令读拼出来的路径、awk `system()` / sed `e`、`bash -c "claude …"` 或用绝对路径调用 claude，都不再被标记 | 冻结前修：纯读命令的参数必须是普通词（引号切开、花括号、反斜杠都不算纯读）；awk、sed 不再算纯读；嵌套 claude 也认 `sh -c` 里和带路径的调用。加了正向探针，原有误报探针仍不作废 |
+| L-2 | 任何输入字段里带斜杠的禁区词仍会作废（Bash description、Grep pattern、TodoWrite 正文） | 待办。冒烟 33 个 transcript 0 命中 |
+| L-3 | 重放文件不加扰动，id 就是内容 hash，副本能认出它们，对重放文件交给原版、对其他文件 T 秒后放弃，重放条件就失效了 | contract 和 BRIEF 写明：副本按内容、hash 或 id 识别评测文件并特判，等于查表，发现即作废。内核侧的“放弃签名”检测（副本耗时在负例上聚在同一个 T）在第一次保留验证器之前做。注释扰动挡不住（去掉注释再 hash 就行），没有采用 |
+| L-4 | 可见汇总收窄后，合并验证器时 incumbent 的 score 会变成 None | 冻结前修：从私有的 `evaluate_full.json` 取，记录和 CONTEXT.md 里只给 2 位有效数字，全精度存 `kernel_private/verifier_incumbent_full.json` |
+| L-5 | user manager 在评测中途停掉时，被 SIGTERM 的 scope 查不到结果，被当成 OOM，写进 L 缓存 | 待办（要改 sandbox.py，会再次改变 judge hash，冒烟里正在重算的 L 基线就作废了）。只影响 L 粗筛和 L 曲线，不会误保留；循环每次评测前都做预检 |
+| L-6 | (a) 冻结中途失败时 loop 可能不经核对就启动；(b) keep rule、二进制 hash 不比对；(c) 学习冒烟没记代码版本；(d) 冻结不要求 vnull | (a) 启动脚本 `start_loop_stage2.sh` 要求冻结记录存在；(b) loop 启动时比对 keep rule 和 Verus/Z3 的 sha256；(c) 冒烟跑在 8fe7554 上，之后的改动不涉及学习路径（只有扫描收窄，run_learn 用同一个扫描函数），记在 HANDOFF；(d) 冻结脚本要求 vnull 不保留、无误判通过 |
+| L-7 | 验证器 gain 保留 2 位小数、剪枝器 gain 3 位小数 | 不改：只影响合并时的并列 |

@@ -105,7 +105,10 @@ Every file you change must be listed under some change. Rounds without a valid
   a copy identical to the incumbent scored 0.99-1.05 of it; at 0.97 it was kept ~21% of the
   time; two passes keep a 12% speedup about half the time.) You see keep, reasons, false
   pass / false fail counts, the candidate/incumbent score ratio (2 significant digits) and the
-  replay results. Every version's false
+  replay results. A copy must not recognise evaluation files (by content, hash or id) and
+  treat them specially (for example hand the replay files to vanilla and give up early on
+  others): that is a lookup table, the arm is void when found, and the one-time audit decides
+  any latency claim. Every version's false
   passes / false fails are recorded and reported; a final latency claim is decided by a one-time
   audit on proofs you never see.
 - learning: the kernel runs `learning/learn` on the minimized materials, rejects any output
