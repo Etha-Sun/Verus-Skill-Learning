@@ -394,6 +394,39 @@ def _arm(rl, wall, acc=True, fail=False, killed=False, rule=False, irl=100.0):
             "prune_wall_s": wall, "tokens": 50, "input_tokens": 100}
 
 
+def test_paired_confirmation_pass():
+    """decision 42: a task counts as a win/loss only if both passes agree; logs are averaged."""
+    rows = [{"task_id": "a", "first": "inc", "inc": _arm(80.0, 100.0), "cand": _arm(40.0, 50.0),
+             "confirm": {"first": "cand", "inc": _arm(80.0, 100.0), "cand": _arm(40.0, 60.0)}},
+            {"task_id": "b", "first": "cand", "inc": _arm(80.0, 100.0), "cand": _arm(40.0, 50.0),
+             "confirm": {"first": "inc", "inc": _arm(40.0, 100.0), "cand": _arm(80.0, 50.0)}},
+            {"task_id": "c", "first": "inc", "inc": _arm(90.0, 10.0), "cand": _arm(90.0, 10.0)}]
+    st = se.paired_stats(rows)
+    assert (st["wins"], st["losses"], st["ties"], st["noisy"]) == (1, 0, 1, 1), st
+    lr = [math.log(0.5), (math.log(0.5) + math.log(2.0)) / 2, 0.0]
+    assert abs(st["mean_log_cost_ratio"] - sum(lr) / 3) < 1e-12 and st["n_confirm_pass"] == 2
+    assert abs(st["sign_p"] - 0.5) < 1e-12
+    assert se.sign_p(5, 0) == 1 / 32 and se.sign_p(0, 0) == 1.0 and abs(se.sign_p(7, 1) - 9 / 256) < 1e-12
+    # the confirmation pass re-runs only non-tied tasks, the other arm first
+    calls = []
+
+    def fake_rows(arms, tids, texts, irl, work, parallel, workers, deadline_s, first=None):
+        calls.append((list(tids), dict(first or {})))
+        return [{"task_id": t, "first": first[t], "inc": _arm(80.0, 1.0), "cand": _arm(40.0, 1.0),
+                 "load_start": "", "load_end": ""} for t in tids]
+
+    rows2 = [{"task_id": "x", "first": "inc", "inc": _arm(80.0, 1.0), "cand": _arm(40.0, 1.0)},
+             {"task_id": "y", "first": "cand", "inc": _arm(80.0, 1.0), "cand": _arm(80.0, 1.0)}]
+    orig = se._paired_rows
+    se._paired_rows = fake_rows
+    try:
+        n = se._confirm_rows({}, rows2, {}, {}, Path("/nonexistent"), 1, 1, 1)
+    finally:
+        se._paired_rows = orig
+    assert n == 1 and calls == [(["x"], {"x": "cand"})] and rows2[0]["confirm"]["first"] == "cand", calls
+    assert "confirm" not in rows2[1]
+
+
 def test_paired_stats_aggregation():
     rows = [{"task_id": "a", "first": "inc", "inc": _arm(80.0, 100.0), "cand": _arm(40.0, 50.0)},
             {"task_id": "b", "first": "cand", "inc": _arm(50.0, 200.0), "cand": _arm(100.0, 200.0, acc=False, killed=True)},
@@ -478,9 +511,11 @@ def test_hidden_paired_eval_shows_aggregates_only():
         assert summ["n_tasks"] == len(E) - n_bad and summ["n_excluded"] == n_bad, summ
         assert summ["cand"]["n_rule_rejected"] > 0 and summ["cand"]["n_failures"] == summ["cand"]["n_rule_rejected"]
         assert summ["paired"]["n_inc_first"] in (summ["n_tasks"] // 2, (summ["n_tasks"] + 1) // 2)
-        assert sum(summ["paired"][k] for k in ("wins", "losses", "ties")) == summ["n_tasks"]
-        # both arms ran fresh on every usable task
-        assert sorted(calls) == sorted((t, a) for t in E if "BADTASK" not in fake[t][1] for a in ("inc", "cand"))
+        assert sum(summ["paired"][k] for k in ("wins", "losses", "ties", "noisy")) == summ["n_tasks"]
+        # both arms ran fresh on every usable task, and once more on the non-tied ones (decision 42)
+        want = {(t, a) for t in E if "BADTASK" not in fake[t][1] for a in ("inc", "cand")}
+        assert set(calls) == want and summ["paired"]["n_confirm_pass"] > 0, summ["paired"]
+        assert len(calls) == len(want) + 2 * summ["paired"]["n_confirm_pass"], (len(calls), summ["paired"])
         # the visible dir: one summary of aggregates, nothing per task
         assert sorted(p.name for p in out.rglob("*")) == ["summary.json"], list(out.rglob("*"))
         vis = (out / "summary.json").read_text()

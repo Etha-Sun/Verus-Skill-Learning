@@ -85,7 +85,8 @@ def fake_paired_hidden(ip, iv, cp, cv, out, **kw):
     g = 0.5 if (cp / "better.txt").exists() and not (ip / "better.txt").exists() else 1.0
     s = {"n_tasks": 10, "paired": {"n_paired": 10, "gm_cost_ratio_cand_over_inc": g,
                                    "gm_prune_wall_ratio_cand_over_inc": 1.0, "se_log_cost_ratio": 0.01,
-                                   "sd_log_prune_wall_ratio": 0.1, "wins": 8 if g < 1 else 0, "losses": 0}}
+                                   "sd_log_prune_wall_ratio": 0.1, "wins": 8 if g < 1 else 0, "losses": 0,
+                                   "sign_p": 1 / 256 if g < 1 else 1.0}}
     out.mkdir(parents=True, exist_ok=True)
     (out / "summary.json").write_text(json.dumps(s))
     return s

@@ -60,6 +60,8 @@ CONTRACT = Path(__file__).resolve().parent / "kernel/contract.md"
 DIGEST = RUN / "digest"
 DUEL_ROUNDS = 2
 SUPEROPT_MIN_GAIN = 0.005
+SUPEROPT_SIGN_ALPHA = 0.05
+SUPEROPT_PARALLEL = 5  # tasks at a time in the paired runs (x 6 pruner workers); 64 cores, memory-gated
 OBJECT_DIRS = {"superopt": ["superopt"], "verifier": ["verifier"], "learning": ["solver", "learning"]}
 # object dirs that must not contain L human-proof lines (only learned skills may)
 NO_L_DIRS = ("solver", "superopt", "verifier", "learning")
@@ -449,7 +451,9 @@ def superopt_verdict(summ: dict, rule: dict) -> dict:
     standard error of the mean log ratio. cheaper: mean log cost ratio < -max(log(1/(1-MIN_GAIN)),
     k*se) and more wins than losses. faster: mean log prune-wall ratio < -max(log(1/0.9), k*se_w)
     with cost not worse beyond noise (mean log cost ratio <= max(log 1.002, k*se)). worse: mean log
-    cost ratio > max(log 1.002, k*se) (a verifier copy that makes the pruner's proofs worse)."""
+    cost ratio > max(log 1.002, k*se) (a verifier copy that makes the pruner's proofs worse).
+    cheaper also needs the one-sided sign test of confirmed wins against confirmed losses at
+    sign_alpha (decision 42: a task counts only when both passes of the paired run agree)."""
     p = summ.get("paired") or {}
     n = p.get("n_paired") or 0
     g, gw = p.get("gm_cost_ratio_cand_over_inc"), p.get("gm_prune_wall_ratio_cand_over_inc")
@@ -460,11 +464,13 @@ def superopt_verdict(summ: dict, rule: dict) -> dict:
     sdw_obs = p.get("sd_log_prune_wall_ratio")
     se_w = max((sdw_obs or 0.0) / math.sqrt(n), (rule.get("sd_log_wall") or 0.0) / math.sqrt(n))
     k = float(rule["k"])
-    cheaper = lc < -max(math.log(1 / (1 - SUPEROPT_MIN_GAIN)), k * se) and p.get("wins", 0) > p.get("losses", 0)
+    sp = p.get("sign_p")
+    cheaper = (lc < -max(math.log(1 / (1 - SUPEROPT_MIN_GAIN)), k * se) and sp is not None
+               and sp <= float(rule.get("sign_alpha", SUPEROPT_SIGN_ALPHA)))
     not_worse = lc <= max(math.log(1.002), k * se)
     faster = lw < -max(math.log(1 / 0.9), k * se_w) and not_worse
     return {"cheaper": bool(cheaper), "faster": bool(faster and not cheaper), "worse": not not_worse,
-            "n": n, "log_cost": round(lc, 5), "log_wall": round(lw, 5), "se": round(se, 5), "se_wall": round(se_w, 5),
+            "n": n, "sign_p": sp, "log_cost": round(lc, 5), "log_wall": round(lw, 5), "se": round(se, 5), "se_wall": round(se_w, 5),
             "k": k}
 
 
@@ -494,7 +500,8 @@ def eval_superopt(wt: Path, ad: Path, start: dict, verifier: Path, pruner_change
         pd = ad / "paired_L_verifier"
         try:
             ps = jload(pd / "summary.json") or se.evaluate_paired(
-                STATE / "superopt", STATE / "verifier", STATE / "superopt", verifier, tasks.splits()["L"], pd)
+                STATE / "superopt", STATE / "verifier", STATE / "superopt", verifier, tasks.splits()["L"], pd,
+                parallel=SUPEROPT_PARALLEL)
         except Exception as e:  # noqa: BLE001
             return {**res, "breaks_pruner": True, "why": f"paired L run failed: {type(e).__name__}"}
         v = superopt_verdict(ps, rule)
@@ -509,7 +516,7 @@ def eval_superopt(wt: Path, ad: Path, start: dict, verifier: Path, pruner_change
     hd = ad / "hidden_paired"
     try:
         hs = jload(hd / "summary.json") or se.evaluate_paired_hidden(
-            STATE / "superopt", STATE / "verifier", pruner, verifier, hd)
+            STATE / "superopt", STATE / "verifier", pruner, verifier, hd, parallel=SUPEROPT_PARALLEL)
     except Exception as e:  # noqa: BLE001  (details stay in kernel_private)
         return {**res, "why": f"hidden paired run failed: {type(e).__name__}"}
     v = superopt_verdict(hs, rule)

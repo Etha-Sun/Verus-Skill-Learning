@@ -577,7 +577,7 @@ ARMS = ("inc", "cand")
 
 
 def _paired_rows(arms: dict, task_ids: list[str], texts: dict, input_rlimits: dict, work: Path,
-                 parallel: int, workers: int, deadline_s: int) -> list[dict]:
+                 parallel: int, workers: int, deadline_s: int, first: dict | None = None) -> list[dict]:
     """Per task: both arms' pruners back to back (the arm that starts first alternates with the
     task index), then the trusted judge of both outputs; nothing cached. An output both arms
     produced is judged once (verdict and rlimit are deterministic). Logs and outputs go to
@@ -589,7 +589,10 @@ def _paired_rows(arms: dict, task_ids: list[str], texts: dict, input_rlimits: di
         i, t = i_t
         wait_mem(workers)
         orig, target, text = _task_file(t), _target(t), texts[t]
-        order = ARMS if i % 2 == 0 else ARMS[::-1]
+        if first and t in first:
+            order = (first[t], [a for a in ARMS if a != first[t]][0])
+        else:
+            order = ARMS if i % 2 == 0 else ARMS[::-1]
         row = {"task_id": t, "first": order[0], "load_start": loadavg()}
         runs = {}
         for a in order:
@@ -614,6 +617,40 @@ def _paired_rows(arms: dict, task_ids: list[str], texts: dict, input_rlimits: di
         return list(pool.map(job, enumerate(task_ids)))
 
 
+def _ratio(row: dict) -> float | None:
+    ci, cc = row["inc"].get("rlimit"), row["cand"].get("rlimit")
+    return cc / ci if ci and cc else None
+
+
+def _outcome(x: float, tie_rel: float = TIE_REL) -> str:
+    return "tie" if abs(x - 1) <= tie_rel else ("win" if x < 1 else "loss")
+
+
+def _confirm_rows(arms: dict, rows: list[dict], texts: dict, input_rlimits: dict, work: Path, parallel: int,
+                  workers: int, deadline_s: int, tie_rel: float = TIE_REL) -> int:
+    """Confirmation pass (decision 42): the tasks whose first-pass cost ratio is not a tie run
+    once more, both arms fresh, the other arm first. A pruner whose output depends on load (an
+    anytime pruner with a deadline) can win or lose a task by luck; seen in the stage-1 smoke
+    (8 wins, 6 losses against the deterministic seed pruner). Ties need no repeat: the seed
+    pruner against itself tied on all 41 tasks of the calibration. Adds row["confirm"]; returns
+    the number of tasks re-run."""
+    todo = [r for r in rows if _ratio(r) is not None and _outcome(_ratio(r), tie_rel) != "tie"]
+    if not todo:
+        return 0
+    first = {r["task_id"]: ("cand" if r["first"] == "inc" else "inc") for r in todo}
+    sub = _paired_rows(arms, [r["task_id"] for r in todo], texts, input_rlimits, work / "confirm", parallel,
+                       workers, deadline_s, first=first)
+    for r, c in zip(todo, sub):
+        r["confirm"] = {k: c[k] for k in ("first", "inc", "cand", "load_start", "load_end")}
+    return len(todo)
+
+
+def sign_p(wins: int, losses: int) -> float:
+    """One-sided sign test: P(at least `wins` wins of wins+losses fair coin flips)."""
+    n = wins + losses
+    return sum(math.comb(n, k) for k in range(wins, n + 1)) / 2 ** n if n else 1.0
+
+
 def _arm_agg(rs: list[dict]) -> dict:
     walls = [max(r["prune_wall_s"], 1e-3) for r in rs]
     return {"n_tasks": len(rs),
@@ -630,23 +667,26 @@ def _arm_agg(rs: list[dict]) -> dict:
 
 def paired_stats(rows: list[dict], tie_rel: float = TIE_REL) -> dict:
     """Paired statistics over tasks: cost = the arm's RLIMIT_RULE cost (its input's when the
-    output is rejected); ratio = cand / inc. wins: cand cheaper by more than tie_rel."""
+    output is rejected); ratio = cand / inc. With a confirmation pass (row["confirm"]), a task's
+    log ratio is the mean over both passes and its outcome counts only if both passes agree
+    (else "noisy", neither win nor loss). wins: cand cheaper by more than tie_rel. sign_p: the
+    one-sided sign test of wins against losses."""
     lr, lw = [], []
-    wins = losses = ties = 0
+    wins = losses = ties = noisy = 0
     for row in rows:
-        ci, cc = row["inc"].get("rlimit"), row["cand"].get("rlimit")
-        wi, wc = row["inc"]["prune_wall_s"], row["cand"]["prune_wall_s"]
-        lw.append(math.log(max(wc, 1e-3) / max(wi, 1e-3)))
-        if not ci or not cc:
+        passes = [row] + ([row["confirm"]] if row.get("confirm") else [])
+        lw.append(statistics.fmean(math.log(max(p["cand"]["prune_wall_s"], 1e-3) / max(p["inc"]["prune_wall_s"], 1e-3))
+                                   for p in passes))
+        xs = [x for x in (_ratio(p) for p in passes) if x is not None]
+        if not xs or _ratio(row) is None:
             continue
-        x = cc / ci
-        lr.append(math.log(x))
-        if abs(x - 1) <= tie_rel:
-            ties += 1
-        elif x < 1:
-            wins += 1
-        else:
-            losses += 1
+        lr.append(statistics.fmean(math.log(x) for x in xs))
+        outs = {_outcome(x, tie_rel) for x in xs}
+        o = outs.pop() if len(outs) == 1 else "noisy"
+        wins += o == "win"
+        losses += o == "loss"
+        ties += o == "tie"
+        noisy += o == "noisy"
     n = len(lr)
     sd = statistics.stdev(lr) if n > 1 else None
     sdw = statistics.stdev(lw) if len(lw) > 1 else None
@@ -654,7 +694,9 @@ def paired_stats(rows: list[dict], tie_rel: float = TIE_REL) -> dict:
             "gm_cost_ratio_cand_over_inc": math.exp(statistics.fmean(lr)) if n else None,
             "mean_log_cost_ratio": statistics.fmean(lr) if n else None,
             "sd_log_cost_ratio": sd, "se_log_cost_ratio": sd / math.sqrt(n) if sd is not None else None,
-            "wins": wins, "losses": losses, "ties": ties, "tie_rel": tie_rel,
+            "wins": wins, "losses": losses, "ties": ties, "noisy": noisy, "tie_rel": tie_rel,
+            "sign_p": sign_p(wins, losses),
+            "n_confirm_pass": sum(1 for row in rows if row.get("confirm")),
             "gm_prune_wall_ratio_cand_over_inc": math.exp(statistics.fmean(lw)) if lw else None,
             "sd_log_prune_wall_ratio": sdw,
             "n_inc_first": sum(row["first"] == "inc" for row in rows),
@@ -675,12 +717,13 @@ def _paired_summary(arms: dict, rows: list[dict], kind: str, inputs: str, worker
             "n_tasks": len(rows), "inc": _arm_agg([r["inc"] for r in rows]),
             "cand": _arm_agg([r["cand"] for r in rows]), "paired": paired_stats(rows),
             "workers": workers, "deadline_s": deadline_s, "load": {"start": load0, "end": loadavg()},
-            "order": "per task: both arms back to back, the first arm alternates with the task index; no cache"}
+            "order": "per task: both arms back to back, the first arm alternates with the task index; no cache; "
+                     "non-tied tasks once more with the other arm first (confirmation pass)"}
 
 
 def evaluate_paired(inc_pruner: Path, inc_verifier, cand_pruner: Path, cand_verifier, task_ids: list[str],
                     out_dir: Path, inputs: dict | None = None, parallel: int = 3, workers: int = 6,
-                    deadline_s: int = 900) -> dict:
+                    deadline_s: int = 900, confirm: bool = True) -> dict:
     """Incumbent vs candidate (pruner, verifier) pairs on visible tasks (L) in one time window,
     both fresh (R4 F2). Writes out_dir/summary.json (aggregates, paired statistics, per_task)
     and out_dir/{inc,cand}/TASK.rs|.prune.log. inputs: optional {task_id: proof text} (default:
@@ -695,6 +738,8 @@ def evaluate_paired(inc_pruner: Path, inc_verifier, cand_pruner: Path, cand_veri
     texts = {t: inputs[t] if inputs and t in inputs else human_text(t) for t in ok}
     irl = {t: hb[t]["rlimit"] for t in ok if texts[t] == human_text(t)}
     rows = _paired_rows(arms, ok, texts, irl, out_dir, parallel, workers, deadline_s)
+    if confirm:
+        _confirm_rows(arms, rows, texts, irl, out_dir, parallel, workers, deadline_s)
     summ = _paired_summary(arms, rows, "paired", "human" if inputs is None else "given", workers, deadline_s, load0)
     summ["excluded"] = [t for t in task_ids if t not in ok]
     keys = ("rlimit", "input_rlimit", "ratio_vs_input", "accepted", "improved", "failure", "rule_rejected",
@@ -702,7 +747,8 @@ def evaluate_paired(inc_pruner: Path, inc_verifier, cand_pruner: Path, cand_veri
     summ["per_task"] = {r["task_id"]: {"first": r["first"], **{a: {k: r[a].get(k) for k in keys} for a in ARMS},
                                        "cost_ratio_cand_over_inc": (r["cand"]["rlimit"] / r["inc"]["rlimit"]
                                                                     if r["cand"].get("rlimit") and r["inc"].get("rlimit")
-                                                                    else None)}
+                                                                    else None),
+                                       "confirm_cost_ratio": (_ratio(r["confirm"]) if r.get("confirm") else None)}
                         for r in rows}
     (out_dir / "summary.json").write_text(json.dumps(summ, indent=1))
     return summ
@@ -716,7 +762,7 @@ def hidden_tasks(parallel: int = 3) -> tuple[list[str], dict]:
 
 
 def evaluate_paired_hidden(inc_pruner: Path, inc_verifier, cand_pruner: Path, cand_verifier, out_dir: Path,
-                           parallel: int = 3, workers: int = 6, deadline_s: int = 900) -> dict:
+                           parallel: int = 3, workers: int = 6, deadline_s: int = 900, confirm: bool = True) -> dict:
     """evaluate_paired on the hidden set (R4 F3): the E tasks' human proofs, which the meta-agent
     never sees. Baselines (RUN/kernel_private/human_<judge>), per-task rows, outputs and logs
     (RUN/kernel_private/superopt_hidden/<out name>_<time>_<rand>/) stay private; out_dir/summary.json
@@ -733,7 +779,10 @@ def evaluate_paired_hidden(inc_pruner: Path, inc_verifier, cand_pruner: Path, ca
         load0 = loadavg()
         ok, hb = hidden_tasks(parallel)
         texts = {t: human_text(t) for t in ok}
-        rows = _paired_rows(arms, ok, texts, {t: hb[t]["rlimit"] for t in ok}, priv, parallel, workers, deadline_s)
+        irl = {t: hb[t]["rlimit"] for t in ok}
+        rows = _paired_rows(arms, ok, texts, irl, priv, parallel, workers, deadline_s)
+        if confirm:
+            _confirm_rows(arms, rows, texts, irl, priv, parallel, workers, deadline_s)
         summ = _paired_summary(arms, rows, "paired_hidden", "human proofs of the hidden set", workers, deadline_s,
                                load0)
         summ.update(set="hidden: E tasks whose human proof the kernel accepts (kernel-private)",
