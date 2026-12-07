@@ -96,7 +96,7 @@ def main() -> None:
     }
     # bound mount points (and their parent skeleton dirs) are expected to be visible
     allowed = [str(edir), str(ep.KERNEL_RO), str(paths.NODE.resolve()), str(paths.CACHE / "rustup"),
-               str(paths.CACHE / "cargo"), str(paths.TOOLCHAIN)] + [str(p) for p in extra]
+               str(paths.CACHE / "cargo"), str(paths.TOOLCHAIN), str(cfg)]  # the build is at sbx.IN_VBUILD, under /tmp
 
     def ok(path: str) -> bool:
         return any(path == a or path.startswith(a + "/") or a.startswith(path + "/") for a in allowed)
