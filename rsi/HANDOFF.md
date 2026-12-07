@@ -5,7 +5,7 @@
 
 ## 当前阶段
 
-阶段 0（第三轮）：判定已收紧（提交 3f8adcd，49 个回归测试全过），L 人写证明基线在按新判定重算。R3 独立对抗审核（Workflow，5 个视角，每条发现由怀疑者复现）在跑；它的修复落地后才跑 42 个 episode 的基线（基线结果绑定 kernel_hash，先跑会因修复而作废）。
+阶段 0（第四轮）：R3 对抗审核的发现已全部处理（提交 aa44a5b、590c655、e391e1d，详见 `REVIEW_LOG.md` 的 R3）。全部测试通过：判定 50、沙箱 5、评测器 13、记账 10、循环 dry-run 1。下一步：跑 42 个 episode 的基线（E30 × rep0 + screen12 × rep1）和种子剪枝器在 L 上的评测，然后 init、冒烟 2–3 轮、冻结。
 
 ## 任务说明更新（2026-12-07 约 01:50，按新版执行）
 
@@ -74,6 +74,13 @@
     - 不可用的 12 个：4 个 NR mmu rl2 目标函数名不唯一，无法定位；5 个结构不合格（write_change、kill_running_thread、kill_scheduled_thread 改了 exec 代码，new_container_with_endpoint 含 `assume`，lemma_concurrent_trs 的 changed 模式新增的 spec fn 与已有函数重名）；3 个拼接后 Verus 不通过（step_MemOp_refines 缺 import，finish_unmap_and_release_lock、write_stutter）。
     - 12 个任务偏少，超优化的数字按"每任务几何平均"报告，并给出逐任务表。
 18. **旧的 `RUN/baseline.json` 指向作废的基线 v1**，已移到 `RUN/audit/baseline_v1_aborted.json`，防止 loop 把它当作基线读入。
+19. **判定改为"guard 必过"**（R3）：lynette 的 `additions` 会漏掉 if/else、while 里的 exec 代码和 proof 函数签名的改动，不再用于放行。代价：新增 import 若遮蔽原文用到的名字仍被拒（历史已解 episode 62 个里有 2 个因此被拒）；解题 agent 的 `check_proof_only.sh` 会提示，它可以改用完整路径。
+20. **元 agent 和学习流程的网络只通 Claude API**（R3）：理由见 REVIEW_LOG。白名单代理每次调用单独起，日志在本轮 scratch 旁的 `.kernel/proxy.log`，被拒的连接作废该臂。
+21. **元 agent 只看 digest，不看原始 episode 日志**（资源规则 + R3）：`rsi/digest.py` 每轮开始刷新 `RUN/digest/`。
+22. **学习比较固定在现任学习配置的链路上**：学习现任的链路一直是种子链路（学习改动不改链路），G2/G3/G4 在阶段 3 用冻结 state 的链路重跑。
+23. **四组在阶段 3 全部重跑（含 G1）**，同一时间窗口交错执行，用循环没用过的 rep（≥ 100）。理由：顺序执行时，API 速度的日间差异会变成成功率差（R3 记账#9）。预算因此要重排，见下表。
+24. **学习保留规则改为单侧配对符号检验（α=0.025）**：零效应误保留约 1.5%，但功效低。学习循环因此很少保留东西；核心结论（3 对 2）来自阶段 3 的新鲜 episode，不依赖循环的保留决定。
+25. **剩余风险**：验证器隐藏变异母本元 agent 可见（以 E 上的一次性 final_audit 为准）；剪枝器能凭任务文件识别任务（明文背答案会被泄露检查抓到，编码后的抓不到）；学习循环的误保留会累积；泄露检查只查文本。
 
 ## DeepSeek 预算（$100，研究开始时 USD 余额 466.06）
 
