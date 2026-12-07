@@ -5,7 +5,7 @@
 
 ## 当前阶段
 
-阶段 0（第四轮）：R3 对抗审核的发现已全部处理（提交 aa44a5b、590c655、e391e1d，详见 `REVIEW_LOG.md` 的 R3）。全部测试通过：判定 50、沙箱 5、评测器 13、记账 10、循环 dry-run 1。下一步：跑 42 个 episode 的基线（E30 × rep0 + screen12 × rep1）和种子剪枝器在 L 上的评测，然后 init、冒烟 2–3 轮、冻结。
+阶段 0 收尾 + 阶段 1 冒烟（2026-12-07 05:30 起）：42 个 episode 的基线 G0 正在跑（种子配置 cfg_0db52f8e289e21c0，12 并行，`RUN/scripts/run_baseline_g0.py`，日志 `RUN/episodes/baseline_g0.log`）；种子剪枝器在 L 上的评测在跑（`RUN/superopt/eval_954f6569c966bb21`）；它一出结果，元 agent 冒烟 2 轮自动开始（`RUN/scripts/start_loop_smoke.sh`，日志 `RUN/loop_smoke.log`）。基线没跑完时学习评测推迟、验证器评测等回放语料（决定 27）。之后：baseline.json、回放语料、阶段 1 审核（1–2 个审核者）、冻结、正式循环。
 
 ## 任务说明更新（2026-12-07 约 01:50，按新版执行）
 
@@ -83,6 +83,8 @@
 25. **剩余风险**：验证器隐藏变异母本元 agent 可见（以 E 上的一次性 final_audit 为准）；剪枝器能凭任务文件识别任务（明文背答案会被泄露检查抓到，编码后的抓不到）；学习循环的误保留会累积；泄露检查只查文本。
 
 26. **种子剪枝器的 guard 副本同步到阶段 0 修好的版本**（2026-12-07，循环开始前）：种子剪枝器自带的 `lib/proof_guard.py` 还是阶段 0 修复前的旧版，把 `requires` 里的 if/else 当成函数体，于是在沙箱里把人写证明判成"header changed"，12 个可用 L 任务中 8 个在 0.1–0.2 秒内放弃（"seed does not verify"）。在宿主上直接跑时，进程里先加载了仓库的新 guard，掩盖了这个问题。处理：把副本换成 `scripts/proof_time/proof_guard.py`（接口不变），作废的状态和评测移到 `RUN/audit/stale_seed_guard/`，重新 init。种子配置因此从 cfg_f9ba6e9bdef72d5a 变为 cfg_0db52f8e289e21c0；在旧配置上跑的那个冒烟 episode 只用来测花费，不算进基线。理由：这是阶段 0 的 harness 修复本应覆盖的副本，不是对剪枝器的优化，发生在第 1 轮之前，不进曲线。
+
+27. **元 agent 的轮次可以在基线跑完之前开始**（2026-12-07，按用户经主会话转达的要求"不要空等"）：剪枝器和验证器的演化不花 DeepSeek 的钱，和基线互不依赖。基线没跑完时，学习评测一律拒绝（记为 refused，不算回退的证据）；验证器评测最多等 4 小时回放语料（语料从基线 episode 固定生成一次），等不到也拒绝。元 agent 的 CONTEXT 里写明这一点，让它这几轮专注 superopt/ 和 verifier/。
 
 ## DeepSeek 预算（$100，研究开始时 USD 余额 466.06）
 
