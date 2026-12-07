@@ -203,6 +203,10 @@ def context(r: int, arm: str, duel: bool, start: dict) -> str:
              "", "## Incumbent verifier copy (kernel evaluation vs vanilla, aggregate)",
              json.dumps(start["inc_verifier"], indent=1)[:1500],
              "", "## Incumbent solver config (learning loop)", json.dumps(li, indent=1, default=str)[:3000], "",
+             *(["**Learning evaluations are unavailable this round** (the stage-0 baseline episodes are still "
+                "running): changes under learning/ or solver/ will be refused, not evaluated. Work on superopt/ "
+                "and verifier/. A verifier evaluation waits for the replay corpus, which is built from the baseline.",
+                ""] if not li.get("config") else []),
              "## Budget",
              f"DeepSeek spent so far in this study: {start.get('study_spend_usd')} USD of 100. Learning-loop "
              f"evaluations are capped by {RUN}/budget.json (current: {json.dumps(jload(RUN / 'budget.json', {}))}).",
@@ -413,7 +417,17 @@ def eval_superopt(wt: Path, ad: Path, start: dict, verifier: Path, pruner_change
             "paired_wall": paired, "gain": round(gain, 5)}
 
 
+CORPUS_WAIT_S = 4 * 3600
+
+
 def eval_verifier(wt: Path, ad: Path) -> dict:
+    # the replay corpus is built once from the stage-0 baseline episodes; rounds that start
+    # while the baseline runs wait for it (CORPUS_WAIT_S), then the evaluation is refused
+    t0 = time.time()
+    while not (RUN / "verifier" / "corpus_replay.json").exists() and time.time() - t0 < CORPUS_WAIT_S:
+        time.sleep(60)
+    if not (RUN / "verifier" / "corpus_replay.json").exists():
+        return {"keep": False, "gain": 0.0, "refused": "replay corpus not built (stage-0 baseline not finished)"}
     out = RUN / "verifier" / f"eval_{ve.tree_hash(wt / 'verifier')}_{int(time.time())}"
     summ = ve.evaluate(wt / "verifier", STATE / "verifier", out)
     c = summ["arms"]["candidate"]
@@ -436,6 +450,8 @@ def build_min_materials(sup: dict) -> tuple[Path, Path]:
 
 
 def eval_learning(wt: Path, ad: Path, r: int, arm: str, start: dict) -> dict:
+    if not start["inc_learning"].get("config"):
+        return {"keep": False, "gain": 0.0, "refused": start["inc_learning"].get("pending", "no learning incumbent")}
     bud = jload(RUN / "budget.json", {})
     spend = batch.study_spend_estimate() or 0.0  # token estimate over all logs, not the lagging balance
     cap = bud.get("learning_loop_stop_at_study_spend", 0)
@@ -590,7 +606,8 @@ def one_round() -> None:
                  "inc_learning": incumbent_learning(), "study_spend_usd": batch.study_spend_estimate(),
                  "ls_before": s, "t0": time.time()}
         if not start["inc_learning"].get("config"):
-            raise RuntimeError("no learning incumbent and no baseline config (RUN/baseline.json)")
+            # stage-0 baseline still running: superopt/verifier rounds may start, learning is deferred
+            start["inc_learning"]["pending"] = "stage-0 baseline not finished: learning evaluations deferred"
         jdump(rd / "start.json", start)
     duel = start["duel"]
     subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "digest.py")], check=False)
