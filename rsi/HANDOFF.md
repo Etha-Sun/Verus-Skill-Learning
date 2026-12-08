@@ -27,7 +27,8 @@
 - 循环自己会停的情况：`RUN/STOP` 文件、磁盘上的代码变了（要改代码：先停，改完在 `RUN/framework_changes.jsonl` 登记 files_sha 和理由，再启动）、scope 预检失败、学习预算到 $40。
 - 停下后重跑 `start_loop_stage2.sh` 即可续跑（中断的一轮会从 eval_partial 接着做）。
 - 待办见决定 45、46。
-- **2026-12-08 04:48 起放了 `RUN/STOP`**：r002 跑完后循环停下，落地决定 46 的改动（第 3 轮起生效），登记后重启。
+- 2026-12-08 04:48 放了 `RUN/STOP`，r002 跑完后循环于 07:15 停下（rc=0）。决定 46 的改动已落地（4812bff），在 `framework_changes.jsonl` 登记，files_sha b2093e0bf2fa1058，第 3 轮起生效。07:16 删掉 STOP 重启，r003 已开始，brief 已注入。
+- 进度：r001 剪枝器回退；r002 剪枝器按原规则保留（隐藏集 11 赢 0 输 18 平，代价几何平均比 0.93；现任 L gm 0.762 → 0.574）。验证器、学习两臂还是种子。
 
 （更早的记录）（暂停前的记录）阶段 0 收尾 + 阶段 1 冒烟（2026-12-07 05:30 起）：42 个 episode 的基线 G0 正在跑（种子配置 cfg_0db52f8e289e21c0，12 并行，`RUN/scripts/run_baseline_g0.py`，日志 `RUN/episodes/baseline_g0.log`）；种子剪枝器在 L 上的评测在跑（`RUN/superopt/eval_954f6569c966bb21`）；它一出结果，元 agent 冒烟 2 轮自动开始（`RUN/scripts/start_loop_smoke.sh`，日志 `RUN/loop_smoke.log`）。基线没跑完时学习评测推迟、验证器评测等回放语料（决定 27）。之后：baseline.json、回放语料、阶段 1 审核（1–2 个审核者）、冻结、正式循环。
 
@@ -307,6 +308,12 @@
       - 04:48 放了 `RUN/STOP`，让 r002 在冻结代码上跑完，记录里的 `code_on_disk_sha` 保持冻结值。改动在 /tmp 的副本里写好并测过：evaluators 34 项（新增 3 项，改写 1 项）、loop dry-run 全部通过。补丁存在 `RUN/audit/decision46_r003.patch`。
       - 循环停下后：落到工作树、提交推送、在 `framework_changes.jsonl` 登记 files_sha，用 `loop.py brief` 排队注入 `RUN/audit/decision46_brief.md`（第 3 轮开始时写进现任 BRIEF，记在 BRIEF_LOG 和 loop_state 的 brief_injections，曲线上算外部信息注入），然后删掉 STOP、重启。contract.md（每轮拼进提示）、种子 BRIEF、verifier README 已同步。
     - 待办 L-2、L-5、待办 4（mountinfo）仍在：后两项改的是 sandbox.py，它在 JUDGE_FILES 里，改了就要在新 judge 下重算 E 基线（1–2 小时），等以后另有需要动 judge 时一起做。
+    - **落地（2026-12-08 07:15–07:17）**：
+      - r002 在冻结代码上跑完，按原规则保留（11:0，符号检验能过），不受本决定影响。这说明原规则也能推进，但本决定的理由不变：只修截止问题的改动仍然保留不了，原规则仍在鼓励去改现任已经能跑完的任务。所以照原计划从第 3 轮起改。
+      - 补丁落地、5 组测试通过（`RUN/audit/d46_*_20261208T071545Z.log`），提交 4812bff 并推送。
+      - 登记 files_sha b2093e0bf2fa1058（effective_round 3），judge hash 仍是 bc732681cdcf，check_frozen 通过。
+      - brief 812b735d 在 r003 开始时注入。07:16 重启，r003 的 start.json 里 round=3，新路径生效。
+      - 落地脚本里的 `git push` 失败了，是手动补推、手动补登记的，原因见“失败过的尝试”。
     - 另记（待办 6）：r001 元 agent 第一次尝试跑了约 30 分钟后因 OAuth 过期失败，自动重试成功。再出现的话，重试前先检查认证状态。
 
 ## DeepSeek 预算（$100，研究开始时 USD 余额 466.06）
@@ -375,5 +382,6 @@
 
 ## 失败过的尝试
 
+- 在 source 了 `RUN/env.sh` 的 shell 里 `git push`：env.sh 改了 HOME，git 读不到认证，报 `could not read Username`。推送要在没加载 env.sh 的 shell 里做（决定 46 落地时遇到）。
 - 直接用整个 verified 文件当人写证明：通不过 verify_proof，已改为拼接。
 - 用去注释的模板拼接：doc 注释被 lynette 视为改动，已改用原始文本。
