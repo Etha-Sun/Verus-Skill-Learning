@@ -317,27 +317,41 @@
       - 落地脚本里的 `git push` 失败了，是手动补推、手动补登记的，原因见“失败过的尝试”。
     - 另记（待办 6）：r001 元 agent 第一次尝试跑了约 30 分钟后因 OAuth 过期失败，自动重试成功。再出现的话，重试前先检查认证状态。
 
-47. **第 4 轮起：元 agent 回答后沙箱静默 600 秒就停掉；有成功的回答就算这次尝试完成**（2026-12-08 08:42–09:00；起因是上层监督 08:42 自查发现 r003 卡住；在 `framework_changes.jsonl` 登记）：
+47. **第 4 轮起：元 agent 回答后沙箱静默 600 秒就停掉；有成功的回答就算这次尝试完成；沙箱的 OAuth 凭据改成内核双向同步的拷贝**（2026-12-08 08:42–09:30；起因是上层监督 08:42 自查发现 r003 卡住，以及之后关于两次 OAuth 过期的 inode 猜测；在 `framework_changes.jsonl` 登记）：
     - **事实**：
       - r003 的元 agent（验证器轮）08:23 给出了成功的回答，但 claude -p 没退出。它留下一个后台 shell 在跑 `until ! pgrep -f "bench.py r3"; do sleep 10; done; ...`。`pgrep -f` 匹配到这个 shell 自己的命令行，循环永远不会结束，claude -p 就一直在等。之前它已经因为两条后台任务通知各多跑了一轮（每轮约 $0.06）。
       - 08:44 我只杀了这个后台 shell 的进程组，没杀 claude -p：`meta.call` 只认 rc==0，杀 claude -p 会被判为失败、整次重跑。
       - claude -p 被唤醒去处理这条通知，这一轮认证失败（"OAuth session expired and could not be refreshed"），最后一条 result 是 is_error，进程退出。按冻结代码，这次尝试被判为失败。
       - 08:49 起了第 2 次尝试，在第 1 次留下的状态上继续：同一次 `meta.call` 内的重试不 reset。如果停掉循环再重启，这一臂的 phase 还是 created，会 reset 回起点、丢掉第 1 次的成果，所以没停。代价是多一次元 agent 会话（约 $7–10 的 Claude 额度、约 1 小时）。
-      - OAuth（待办 6 第二次出现）：宿主的 credentials 在 08:27 被别的进程刷新过（之后还有 7.7 小时才过期）。沙箱里的 claude 从 07:16 起一直用内存里的旧令牌，旧的刷新令牌已经被轮换，所以刷新失败。白名单代理没有拒绝过连接。第 2 次尝试重新读文件，认证正常。
+      - OAuth（待办 6 第二次出现，r001 第 1 次尝试是第一次）：
+        - 上层监督的猜测是：单文件 `--bind` 绑定的是沙箱启动时那个 inode；宿主上的 Claude 进程刷新令牌时是写新文件再 rename，换了 inode，沙箱里还是旧文件；而刷新令牌每次都会轮换，旧的随即作废。
+        - 已核实：宿主文件的创建时间等于修改时间（都是 08:27:20），说明 08:27 的刷新是新建文件，不是原地改写。代码注释里"刷新时原地改写"的前提是错的。
+        - 时间线也对得上：r003 第 1 次尝试 07:16 启动，一直看到旧文件；08:44 再发请求时，旧的刷新令牌已经作废，刷新失败。白名单代理没有拒绝过连接。第 2 次尝试 08:49 启动，绑到的是新文件，认证正常。
+        - 宿主上同时开着好几个 claude 进程，一个刷新后其他的不会失败，可见 Claude Code 在刷新前会重新读文件。所以只要沙箱看到的是最新的文件就够了。这一点是推断，没有直接验证。
     - **改动（第 4 轮起）**：
       - `meta.run_sandboxed`：transcript 里出现 result 事件后，只要 transcript 连续 `RESULT_GRACE_S` = 600 秒没有新输出，就停掉沙箱。做法是杀外层 bwrap；内层有 --die-with-parent，pid 命名空间里的进程全部结束，和原来的超时路径一样。
       - `meta.call`：一次尝试只要有成功的 result 就算完成，不管之后的通知轮是否失败、退出码是什么。result 文本取第一个成功的 result（会话的回答），usage 取最后一个（累计值）。记录 rc、stopped_after_result、errors_after_answer。原来的判据是 rc==0 且最后一个 result 成功。
+      - `meta.sandbox` 和 `CredSync`：沙箱不再单文件 bind 宿主的 credentials，而是在内核生成的 `~/.claude`（整个目录挂载）里放一份拷贝。会话期间内核每 2 秒检查两边文件是否变了，以 expiresAt 较新的一方为准，原子写（0600）。
+        - 宿主刷新：同步进沙箱。
+        - 沙箱里的 claude 自己刷新：同步回宿主。否则宿主手里的刷新令牌已被轮换，宿主上的会话会在下次刷新时失败。
+        - 沙箱往宿主写只在同一账号（accountUuid、organizationUuid、subscriptionType 相同，字段集合相同）、且过期时间不超过 7 天时才做。
+        - 符号链接只会被替换、不会跟随。日志只记方向和过期时间，不记内容。
+        - 这和原来 rw 单文件 bind 下沙箱本来就能写宿主文件相比，没有扩大权限。元 agent 碰 credentials 本来就会被 scan_transcript 标记。
+        - `learning_eval` 用的是同一个 sandbox，也一并受益。
       - contract.md 加一段：会话以回答结束；回答后静默 10 分钟，沙箱会被停掉；基准要在回答前跑完或停掉。
-      - 测试（`tests/test_sandbox_escapes.py` 新增 3 项）：
+      - 测试（`tests/test_sandbox_escapes.py` 新增 4 项，另在 test_meta_sandbox 里加一条"沙箱里没有 credentials 的 bind 挂载"）：
+        - 凭据同步（只用临时文件，不碰真实凭据）：宿主换 inode 刷新后同步进沙箱；沙箱刷新后同步回宿主；其他账号、过期时间离谱、格式坏的文件、符号链接都不会传回宿主；日志里没有令牌。
         - 判定：成功回答之后的失败通知轮不算失败；没有成功回答的算失败。
         - 普通进程上的宽限：回答后还在输出时不停；没有回答时不适用；超时照旧。
-        - 真沙箱：复现 r003 那个自匹配等待循环，外加一个 setsid 后台 shell，3 秒宽限后停掉，宿主上无残留。在 /tmp 副本上全部通过，其余 4 组测试也通过。
+        - 真沙箱：复现 r003 那个自匹配等待循环，外加一个 setsid 后台 shell，3 秒宽限后停掉，宿主上无残留。
+        - 在 /tmp 副本上全部通过。真沙箱测试用临时锁跑，因为 meta.lock 被第 2 次尝试占着；宿主凭据文件前后 inode 和 mtime 不变。其余 4 组测试也通过：test_accounting 有一次 1/11 偶发失败（DeepSeek 代理测试里的请求还在 pending），在副本和工作树上重跑都是 11/11。
     - **为什么取 600 秒、按静默计时**：回答之后的通知轮也会写 transcript（每轮几秒到几十秒），按静默计时就不会在通知轮中途停掉。回答之后的输出本来就不该再影响这一轮。
-    - **为什么这样判成功**：回答时 ROUND.json 已经写好，之后的通知轮失败不会撤销已有的改动。没有成功回答的情况（中途认证失败、限流）仍然重试，和以前一样。所以这里不再另加"重试前检查认证"（待办 6）。
+    - **为什么这样判成功**：回答时 ROUND.json 已经写好，之后的通知轮失败不会撤销已有的改动。没有成功回答的情况（中途认证失败、限流）仍然重试，和以前一样。
+    - **为什么选内核同步，不用长期 token（`claude setup-token` + CLAUDE_CODE_OAUTH_TOKEN）**：同步修的就是已核实的原因，不需要用户去浏览器授权，也不用在环境变量里放一个一年期的 token。如果同步之后还出现 OAuth 失败，再考虑长期 token。
     - **不受影响**：judge hash 和 kernel_hash（meta.py、contract.md 都不在里面）。`learning_eval` 调用 `run_sandboxed` 时不传 transcript，行为不变。
     - **实施**：
       - 08:47 放了 STOP，r003 跑完后循环停下。
-      - `RUN/scripts/apply_decision47.sh` 依次：打补丁 `RUN/audit/decision47_r004.patch`；跑 5 组测试（含真沙箱，需要 meta.lock 空闲）；提交并用登录 HOME 推送；登记 effective_round 4。
+      - `RUN/scripts/apply_decision47.sh` 依次：打补丁 `RUN/audit/decision47_r004.patch`；跑 5 组测试（含真沙箱，需要 meta.lock 空闲）；做认证冒烟（新沙箱里用 Haiku 答一句话，确认拿拷贝的凭据能认证）；提交并用登录 HOME 推送；登记 effective_round 4。
       - 然后删 STOP、重启。
     - **补记决定 46 漏掉的一点**：`verifier_eval.py` 在 kernel_hash 的输入里，所以 kernel_hash 从 90109eb69717 变成了 fa9a1f251b1e。现任配置的 42 个基线 episode 本来就记在 865e70369775 下（冻结时已经不能复用，见决定 45），新增影响只有 2 个 episode。
 
