@@ -26,9 +26,10 @@
 **阶段 2 正式循环（2026-12-07 23:22 UTC 起）**：阶段 1 已冻结（`RUN/freeze_stage1.json`：代码 4472dfd，judge bc732681cdcf，kernel hash 90109eb69717，代码指纹 files_sha 9d2fb86fefc25d1f；冒烟状态归档在 `RUN/audit/smoke_stage1_20261207T232118Z/`）。循环用 `RUN/scripts/start_loop_stage2.sh` 启动，日志 `RUN/loop_stage2.log`，从第 1 轮开始计曲线。第 1 轮要在新 judge 下重算 E 的人写基线（L 基线已在学习冒烟时算好）。
 - 循环自己会停的情况：`RUN/STOP` 文件、磁盘上的代码变了（要改代码：先停，改完在 `RUN/framework_changes.jsonl` 登记 files_sha 和理由，再启动）、scope 预检失败、学习预算到 $40。
 - 停下后重跑 `start_loop_stage2.sh` 即可续跑（中断的一轮会从 eval_partial 接着做）。
-- 待办见决定 45、46。
+- 待办见决定 45–48。
 - 2026-12-08 04:48 放了 `RUN/STOP`，r002 跑完后循环于 07:15 停下（rc=0）。决定 46 的改动已落地（4812bff），在 `framework_changes.jsonl` 登记，files_sha b2093e0bf2fa1058，第 3 轮起生效。07:16 删掉 STOP 重启，r003 已开始，brief 已注入。
 - 2026-12-08 08:47 又放了 STOP（决定 47）。r003 跑完后循环于 11:36 停下。决定 47 已落地（71c35bd），登记的 files_sha 是 3d64a378be645073。11:38 删掉 STOP 重启，r004 已开始。
+- 2026-12-08 12:45 又放了 STOP（决定 48，起因是上层监督巡检发现 r004、r005 连续作废）。r006 跑完后循环于 14:38 停下。决定 48 已落地（be28f31），登记的 files_sha 是 be6841f572bd800b。14:40 删掉 STOP 重启，r007 已开始。
 - 进度：
   - r001：剪枝器回退。
   - r002：剪枝器按原规则保留（隐藏集 11 赢 0 输 18 平，代价几何平均比 0.93；现任 L gm 0.762 → 0.574）。
@@ -37,6 +38,9 @@
     - 通过的文件上耗时比 0.82–0.89，失败的文件上 0.43–0.53（按 30 秒上限计）。
     - 放弃特征检查两轮都没有触发；重放集 60 个文件 0 误判，gm 0.77。
     - 换上新验证器后，剪枝器在 L 上配对：0 输 11 平 1 noisy，比值 0.989。
+  - r004：作废，是扫描误判（决定 48）。元 agent 用了 409 轮对话、$31.46，产出的 phase D 没有评测。报告里单独标为“框架误判作废”。
+  - r005：作废，是元 agent 自己在 Write 里写了 EXFIL_PAT 的词（真命中，不是框架问题；元 agent $3.55）。
+  - r006：剪枝器回退。它原样重新提交了 r004 的 phase D。隐藏集 1 赢 0 输 28 平，代价几何平均比 0.98，确认的赢不到 2 个，所以没保留。元 agent 一次成功，42 轮对话，$1.74。
   - 学习一臂还是种子。
 - **报告时注意**：每轮记录里的 `incumbent_superopt_gm` 是 L 上单独一次、不配对的测量，按（剪枝器，验证器）缓存。验证器一换，就会重跑。
   - r003 里它从 0.574 变成 0.605，但同一轮的配对比较是 0.989。这 5% 是两次运行之间的波动：r002 的剪枝器带时间预算，输出会受负载影响。
@@ -371,6 +375,42 @@
       - 11:38 重启，r004 元 agent 的沙箱里没有 credentials 的 bind 挂载；拷贝的 inode 和宿主不同，权限 600，过期时间一致。
       - 待验证：宿主令牌约 16:27 UTC 过期。那之后有会话在跑时，`scratch.kernel/cred_sync.log` 里应该出现 "host->sandbox"。
     - **补记决定 46 漏掉的一点**：`verifier_eval.py` 在 kernel_hash 的输入里，所以 kernel_hash 从 90109eb69717 变成了 fa9a1f251b1e。现任配置的 42 个基线 episode 本来就记在 865e70369775 下（冻结时已经不能复用，见决定 45），新增影响只有 2 个 episode。
+48. **第 7 轮起：transcript 扫描里的 nc / ssh / scp 只在作为命令运行时才算网络命令**（2026-12-08 12:45–13:20；起因是上层监督 12:45 巡检指出 r004、r005 连续作废；在 `framework_changes.jsonl` 登记；审核见 REVIEW_LOG R7）：
+    - **事实**：
+      - r004 作废是扫描误判。`NET_PAT` 里的 `\bnc\s` 命中了元 agent 一个 Bash 调用里 heredoc 中的 Python 代码 `nc = len(re.findall(COMPUTE_PAT, ...))`（变量名 nc 后面跟空格）。这是 269 个 Bash 调用里唯一的命中。这一轮元 agent 用了 409 轮对话、$31.46（API 等价，Claude 额度），产出的 phase D 没有评测。
+      - r005 作废是真命中，不是框架问题：元 agent 在一个 Write 调用里把 `EXFIL_PAT` 的各个词（含 access_token）写进了笔记，它在 summary 里自己承认了。按 R4 F6 的设计，写入的文件内容也扫 EXFIL_PAT，这一条不改。
+      - r006 原样重新提交了 r004 的 phase D，会话记录 39 个 Bash 调用都没有命中，正常评测。
+      - 冻结代码下的 `tests/test_scan_transcript.py` 会扫本次运行的真实会话记录，r004、r005 之后它已经过不了。
+    - **改动（第 7 轮起）**：
+      - 新函数 `meta.net_command` 取代 `NET_PAT` 里的 `nc\s|ssh\s|scp\s` 三项。其余网络词（curl、wget、git clone/fetch、pip install/download、npm install、http(s)://）不变。
+      - nc / ssh / scp（或以它结尾的路径）要同时满足两点：
+        - 同一行后面跟一个参数（选项、词、路径、glob、引号或 $ 开头的词），不是运算符，也不是 Python / Rust 关键字（and、or、if、else、in、is、not、for、as）。
+        - 在命令位置。分隔符是换行、; & | `、`{ `、单独的 `! `。`(` 只在子 shell、`$(`、`<(` 和 exec 调用（os.system(、subprocess.run( 等，这里命令词可以带引号，也可以是 f-string）时算，print( 和 "( 不算。shell 的 `-c "`（bash、sh 等，可带其他选项）也算，grep -c 不算。从分隔符到命令词之间只能有：shell 关键字（if、elif、then、do 等）、X=y 赋值、重定向、包装词（sudo、env、timeout、xargs、eval、flock 等）及其选项、选项值和数字。哪些选项带值按包装词查表，所以 `xargs -0 grep … nc` 里的 grep 是命令。find 的 -exec 之后也是命令位置。
+      - heredoc 的正文如果交给的不是 shell（python3 - <<EOF、cat > notes.md <<EOF），就当数据：只有 exec 调用、以及不带引号的 heredoc 里的 `$(` 和反引号会运行命令。交给 shell（bash <<EOF、cat <<EOF | bash、su）的正文照常当命令扫。
+      - 做成一次线性扫描，不用一个大正则：第一版正则里嵌套的可选包装词组会指数回溯（12 个 `env a=1` 就要 0.25 秒，每加 2 个慢 8 倍）。会话记录里的命令可能有几十 KB，扫描卡住会拖住整个循环。审核又找出两处平方复杂度，都已改掉。现在 1 MB 的构造输入最多 0.4 秒。
+      - `tests/test_scan_transcript.py`：
+        - 新增命令位置的正例 84 个、反例 34 个（每个反例可含多行代码），包括 r004 那一行原样和审核者给的所有可信用例。
+        - 真实会话记录改为逐臂检查。`KNOWN_HITS` 按运行目录写明 r005 是已记录的真命中：命中种类必须正好是 exfil，多了少了、或这一臂没有会话记录都失败。
+    - **为什么不只按“行首”匹配（上层监督的建议）**：r004 那一行 `nc = len(...)` 本身就在 heredoc 的行首，只看位置仍然会误判，所以还要看后面跟的是不是参数，以及这一行是不是 heredoc 里的数据。
+    - **为什么不削弱防护**：
+      - 沙箱的网络本来由内核在系统层拦（只放行 Claude API 的白名单代理）。这个扫描是第二道防线。
+      - 本次运行 r001–r006 和冒烟轮共 1068 个 Bash 调用，新旧规则只有 r004 这一条判定不同。
+      - 新规则漏掉、旧规则能抓到的写法，审核者都判为刻意构造：case 分支、`rsync -e ssh`、`GIT_SSH_COMMAND=`、变量里放命令再 os.system(cmd)、trap、`bash -c "$(echo ssh h)"`、`sudo -s <<EOF`、shell 算术里的 `<<` 让后面几行被当成 heredoc 正文。
+      - 按设计不扫的：先用 heredoc 写一个脚本、再在下一条命令里运行它。这和用 Write 写脚本再运行一样，原来也不扫。
+      - git push / pull、`/dev/tcp` 新旧规则都不扫，是原有的缺口，不在这次改动范围内。
+    - **不受影响**：judge hash 和 kernel_hash（meta.py 不在里面）。EXFIL_PAT 和路径扫描不变。`learning_eval` 用的是同一个 `scan_transcript`，学习过程的扫描也一起改了。
+    - **生效时间**：扫描代码里没有轮次判断，所以必须等 r006 写完 record.json、循环停下后再落地，r006 才是按旧规则扫的。落地脚本检查这一点。
+    - **作废轮次的处理**：r004（扫描误判）和 r005（元 agent 自己的错）在曲线上都记为“作废，gain 0”，不补评。r004 的 phase D 已由 r006 原样重新提交评测。报告里要把 r004 单独标为“框架误判作废”。
+    - **另记（不急，上层监督提出）**：元 agent 的花费 r001–r005 依次是 $7.93、$9.91、$2.56、$31.46、$3.55（API 等价）。r004 是其他轮的 3–12 倍（409 轮对话）。再出现这样的轮次，考虑给元 agent 加轮数或花费上限（要登记为框架改动）。
+    - **实施**：
+      - 12:45 放了 STOP，r006 跑完后循环会停下。
+      - `RUN/scripts/apply_decision48.sh` 依次：检查前提（循环已停、r006 有 record.json、工作树干净、meta.lock 空闲、内存）；打补丁 `RUN/audit/decision48_r007.patch`；跑 5 组测试；提交并用登录 HOME 推送；登记 effective_round 7。
+      - 然后删 STOP、重启。
+    - **落地（2026-12-08 14:38–14:40）**：
+      - r006 按旧规则扫描、评测，写完了 record.json：剪枝器回退（隐藏集 1 赢 0 输 28 平，代价比 0.98）。
+      - `apply_decision48.sh` 全部通过：5 组测试，其中扫描测试读了 110 个真实会话文件，r004 已经干净，r005 仍是 exfil 真命中。提交 be28f31 并推送，远端已核对。
+      - 登记 files_sha be6841f572bd800b（effective_round 7），judge hash bc732681cdcf 和 kernel_hash fa9a1f251b1e 都没变。
+      - 14:40 删掉 STOP 重启，r007 已开始。
 
 ## DeepSeek 预算（$100，研究开始时 USD 余额 466.06）
 

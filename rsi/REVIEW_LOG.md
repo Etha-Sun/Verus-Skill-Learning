@@ -173,3 +173,23 @@
 | L-5 | user manager 在评测中途停掉时，被 SIGTERM 的 scope 查不到结果，被当成 OOM，写进 L 缓存 | 待办（要改 sandbox.py，会再次改变 judge hash，冒烟里正在重算的 L 基线就作废了）。只影响 L 粗筛和 L 曲线，不会误保留；循环每次评测前都做预检 |
 | L-6 | (a) 冻结中途失败时 loop 可能不经核对就启动；(b) keep rule、二进制 hash 不比对；(c) 学习冒烟没记代码版本；(d) 冻结不要求 vnull | (a) 启动脚本 `start_loop_stage2.sh` 要求冻结记录存在；(b) loop 启动时比对 keep rule 和 Verus/Z3 的 sha256；(c) 冒烟跑在 8fe7554 上，之后的改动不涉及学习路径（只有扫描收窄，run_learn 用同一个扫描函数），记在 HANDOFF；(d) 冻结脚本要求 vnull 不保留、无误判通过 |
 | L-7 | 验证器 gain 保留 2 位小数、剪枝器 gain 3 位小数 | 不改：只影响合并时的并列 |
+
+## R7 决定 48 的审核：扫描里 nc / ssh / scp 只按命令算（2026-12-08 12:55–13:15，1 个独立审核者，两轮）
+
+原文和处理：`RUN/audit/R7_d48_review_raw.md`。审核对象是 9f2b027 加 `RUN/audit/decision48_r007.patch`（第一版和修改版）。两轮结论都是“同意，需修改”，没有阻断问题。
+
+| id | 轮 | 问题 | 处理 |
+|---|---|---|---|
+| R7-1 | 1 | 漏报：`bash -lc`、`sh -ec`；`elif`；包装词的选项用完 4 个词的窗口（`xargs -0 -n 1 -P 8 -I {} scp`、`timeout -k 5 -s TERM 30 nc`）；f-string 里的 `os.system(f"scp …")` | `-[A-Za-z]*c "` 算分隔符；加 elif；包装词的选项和选项值不占窗口（第 2 轮又改成按表判断）；exec 调用里允许 `[rbfu]` 前缀 |
+| R7-2 | 1 | 仍误报（正是 r004 那类场景）：`print("nc count:", nc)`、heredoc 或 docstring 行首的 `nc counts …`、`echo "(nc …"` | `(` 只在子 shell、`$(`、`<(`、exec 调用时算命令位置；不交给 shell 的 heredoc 正文当数据 |
+| R7-3 | 1 | 较少见的误报：`timeout 60 grep -rn nc`、`grep -c 'nc ' f`、`echo "Done! ssh …"` | 包装词后第一个普通词就是命令；`-c "` 只在 shell 之后算；`!` 只在单独出现时算分隔符 |
+| R7-4 | 1 | KNOWN_HITS 只按（轮，臂）区分，换一个运行目录会误放行 | 按运行目录区分，并断言每个已知命中的臂都被检查到 |
+| R7-5 | 1 | 扫描代码没有轮次判断，r006 没写完 record.json 就落地，r006 会按新规则扫 | 落地脚本要求 r006 有 record.json |
+| R7-6 | 1 | learning_eval 用同一个扫描 | 写进 HANDOFF 决定 48 |
+| R7-7 | 2 | 两处平方复杂度：长 token 后接 `.(` 时找末尾标识符；heredoc 所在行上找 shell 词的正则（50 KB 要 3–7 秒） | 只看 token 末尾 40 个字符；shell 词改为切词后查集合。审核者的 perf3 全部线性，106 KB 最多 183 ms |
+| R7-8 | 2 | 漏报：`bash -o pipefail -c '…'`（最后一个词是 pipefail） | 同一段里出现过 shell 词就算 |
+| R7-9 | 2 | 误报：`xargs -0 grep -ln nc`、`sudo -E grep …`、`nice -19 grep …`（不带值的选项把命令词当成了选项值） | 每个包装词一张“带值的短选项”表；长选项不带 = 时视为带值 |
+| R7-10 | 2 | 可选：单引号里的 `<<`（`python3 -c 'print(1 << n)'`）被当成 heredoc；heredoc 交给 su | 都采纳 |
+| R7-11 | 1、2 | 按设计或刻意构造才会漏的：case 分支、`rsync -e ssh`、`GIT_SSH_COMMAND=`、变量里放命令、trap、`sudo -s <<EOF`、shell 算术里的 `<<`；先写脚本再运行 | 不改，写进 HANDOFF 决定 48；git push/pull、`/dev/tcp` 是原有缺口 |
+
+修完后没有第三轮：审核者说没有阻断问题，第 2 轮的修改都是它给出的做法（决定 45 的收敛规则）。测试 4/4 通过；本次运行 1068 个真实 Bash 调用，新旧规则只有 r004 那一条判定不同。
