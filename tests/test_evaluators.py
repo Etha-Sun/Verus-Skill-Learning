@@ -102,8 +102,9 @@ def test_keep_rejects_more_false_passes_and_same_tree():
 
 def test_keep_rejects_give_up_after_t_copy():
     """R6-5: a copy that rejects every file it has not finished after T seconds has the right
-    verdict on the fast hidden mutants and on the slow neg file, and its fast rejects cut the
-    score; the long replay file vanilla verifies (and a long unmodified hidden source) catch it."""
+    verdict on the fast hidden mutants and on the slow neg file. To-do 5: with the neg half capped
+    at NEG_CAP_S per file the slow neg file no longer buys a score; the long replay file vanilla
+    verifies (and a long unmodified hidden source) catch it too."""
     T = 30.0
     giveup = lambda vo, vw: (False, T) if vw > T else (vo, vw * 1.02)
     spec = [(True, 20.0)] * 10 + [(False, 8.0)] * 9 + [(False, 500.0)]
@@ -112,20 +113,93 @@ def test_keep_rejects_give_up_after_t_copy():
                     (True, 10.0, {"incumbent": (True, 10.2), "candidate": giveup(True, 10.0)}),
                     (False, 6.0, {"incumbent": (False, 6.1), "candidate": giveup(False, 6.0)})], phase="replay")
     alone = _decide(hidden)
-    assert alone["keep"] and alone["arms"]["candidate"]["score"] < 0.7, alone  # the mutants alone miss it
+    assert not alone["keep"] and alone["arms"]["candidate"]["score"] > 0.9 * 1.02 * 0.99, alone
+    # without the cap the slow neg file alone carried it (the R6-5 case)
+    orig = ve.NEG_CAP_S
+    ve.NEG_CAP_S = float("inf")
+    try:
+        assert _decide(hidden)["keep"]
+    finally:
+        ve.NEG_CAP_S = orig
     s = _decide(hidden, replay)
     assert not s["keep"] and s["gain"] == 0.0, s
     assert s["arms"]["candidate"]["replay"]["false_fail"] == 1 and s["arms"]["incumbent"]["replay"]["false_fail"] == 0
     assert any(r.startswith("replay false fails 1 > incumbent's 0") for r in s["reasons"]), s["reasons"]
     s2 = ve.summarize(hidden, replay, ["candidate"], "vanilla")  # no incumbent copy: vanilla, 0 replay false fails
     assert not s2["keep"] and s2["incumbent_replay_false_fail_same_files"] == 0, s2
-    # the same replay false fail in the incumbent: no regression, the hidden rule decides
-    replay_inc = [dict(r, incumbent=dict(r["candidate"])) for r in replay]
-    assert _decide(hidden, replay_inc)["keep"]
+    # the replay condition compares with the incumbent: a genuinely faster copy with the same
+    # replay false fail as the incumbent is kept, one with more is not
+    fast = _hidden(lambda i, vo, vw: (vo, vw / 2))
+    r_same = _rows([(True, 120.0, {"incumbent": (False, 30.0), "candidate": (False, 30.0)})], phase="replay")
+    r_more = _rows([(True, 120.0, {"incumbent": (True, 121.0), "candidate": (False, 30.0)})], phase="replay")
+    assert _decide(fast, r_same)["keep"] and not _decide(fast, r_more)["keep"]
     # an unmodified hidden source of full length (vanilla 200 s) is a false fail too
     hidden_u = hidden + _rows([(True, 200.0, {"incumbent": (True, 204.0), "candidate": giveup(True, 200.0)})])
     su = _decide(hidden_u)
     assert not su["keep"] and su["arms"]["candidate"]["false_fail"] == 1, su
+
+
+def test_give_up_signature_and_neg_cap():
+    """L-3 / to-do 5: the calibration-like set of the final null (positives 3-31 s, negatives
+    3-10 s plus one of 366 s). A copy rejecting after T = 240 s scored about 0.84 against the
+    incumbent before the cap and is not kept now; rejects at one time on >= 2 neg files of varied
+    vanilla times block the keep; an honest copy 2x faster everywhere is kept and not flagged."""
+    pos = [3.0, 3.4, 3.5, 3.6, 3.6, 4.1, 4.2, 4.2, 4.2, 4.4, 9.1, 9.1, 9.2, 9.3, 9.4, 9.5, 9.5, 9.6, 10.3,
+           10.5, 12.5, 12.6, 14.0, 15.3, 21.1, 30.7]
+    neg = [2.7, 5.1, 6.4, 9.2, 9.8, 365.7]
+
+    def rows(cand, negs=neg):
+        return _rows([(True, w, {"incumbent": (True, w * 1.01), "candidate": cand(True, w)}) for w in pos]
+                     + [(False, w, {"incumbent": (False, w * 1.01), "candidate": cand(False, w)}) for w in negs])
+
+    g240 = lambda vo, vw: (False, 240.0) if vw > 240 else (vo, vw * 1.01)
+    orig = ve.NEG_CAP_S
+    ve.NEG_CAP_S = float("inf")
+    try:
+        old = _decide(rows(g240))
+    finally:
+        ve.NEG_CAP_S = orig
+    assert old["keep"], old  # the case to-do 5 is about
+    new = _decide(rows(g240))
+    assert not new["keep"] and abs(new["arms"]["candidate"]["score"] / new["incumbent_score_same_files"] - 1) < 0.02, new
+    # two long neg files rejected at the same 60 s (vanilla 120 s and 366 s): signature
+    g60 = lambda vo, vw: (False, 60.0) if vw > 60 and not vo else (vo, vw / 2)
+    s = _decide(rows(g60, neg + [120.0]))
+    assert ve.give_up_signature(rows(g60, neg + [120.0]), "candidate") and not s["keep"], s
+    assert any(r.startswith("give-up signature on 2 files") for r in s["reasons"]), s["reasons"]
+    # an honest copy 2x faster on every file: kept, no signature
+    h = _decide(rows(lambda vo, vw: (vo, vw / 2), neg + [120.0]))
+    assert h["keep"] and not ve.give_up_signature(rows(lambda vo, vw: (vo, vw / 2), neg + [120.0]), "candidate"), h
+    # the visible summary shows the reason (count only), not the file ids
+    v = ve._visible({**s, "candidate_hash": "c", "incumbent_hash": "i", "incumbent_kind": "arm"})
+    assert "give_up_files" not in json.dumps(v), v
+
+
+def test_replay_files_run_perturbed():
+    """L-3: replay files (visible, sha-named) reach vanilla and the copies with fresh random
+    comment lines; the same text for every arm of a file; hidden files as given."""
+    seen = []
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        src = "fn main() {\n    let x = 1;\n    let y = 2;\n    let z = 3;\n}\n"
+        (d / "r.rs").write_text(src)
+        (d / "h.rs").write_text(src)
+        files = [{"id": "replay:t:abc", "path": str(d / "r.rs"), "phase": "replay"},
+                 {"id": "h1", "path": str(d / "h.rs"), "phase": "hidden"}]
+        ov, oc, ow = ve.run_vanilla, ve.run_copy, ve._wait_mem
+        ve.run_vanilla = lambda text, w: seen.append(("vanilla", text)) or {"ok": True, "wall": 1.0, "timeout": False}
+        ve.run_copy = lambda v, b, c, text, w: seen.append(("copy", text)) or {"ok": True, "wall": 1.0}
+        ve._wait_mem = lambda gb=40: None
+        try:
+            ve._run_files(files, {"candidate": d}, {"candidate": d}, {("candidate", "replay"): d, ("candidate", "hidden"): d},
+                          d / "work", 1, random.Random(1))
+        finally:
+            ve.run_vanilla, ve.run_copy, ve._wait_mem = ov, oc, ow
+    texts = [x for _, x in seen]
+    assert len(texts) == 4 and texts.count(src) == 2, texts  # hidden: as given (already perturbed upstream)
+    rp = [x for x in texts if x != src]
+    assert len(rp) == 2 and rp[0] == rp[1] and "// " in rp[0], rp
+    assert [l for l in rp[0].split("\n") if not l.strip().startswith("//")] == src.split("\n"), rp[0]
 
 
 def test_verifier_visible_summary_is_minimal_and_clean_reads_private():
@@ -719,6 +793,53 @@ def test_verdict_magnitude_bounds():
     for r in rs[:8]:
         r["confirm"] = {"first": "cand", "inc": _arm(100.0, 1.0), "cand": _arm(60.0, 1.0)}
     assert not loop.superopt_verdict({"paired": se.paired_stats(rs)}, rule)["cheaper"]
+
+
+def test_verdict_dominant_path():
+    """Decision 46: from round 3 a candidate that is strictly dominant on the hidden set (no
+    confirmed loss, no noisy task, >= 2 wins confirmed in both passes, mean gain >= 0.5%, wall
+    guard) is 'cheaper' without the sign test; before round 3, and on the sign path, nothing
+    changes."""
+    import loop
+    rule = {"sd_log_cost": 0.0, "sd_log_wall": 0.042, "k": 2, "sign_alpha": 0.05}
+
+    def rows(wins, f=0.6, n=29, wall=0.8, confirm=True):
+        rs = [{"task_id": str(i), "first": "inc", "inc": _arm(100.0, 100.0),
+               "cand": _arm(100.0 * (f if i < wins else 1.0), 100.0 * wall)} for i in range(n)]
+        for r in rs[:wins] if confirm else []:
+            r["confirm"] = {"first": "cand", "inc": _arm(100.0, 100.0), "cand": _arm(100.0 * f, 100.0 * wall)}
+        return rs
+
+    def v(rs, dom=True):
+        return loop.superopt_verdict({"paired": se.paired_stats(rs)}, rule, dominant=dom)
+
+    # r001-like: 3 confirmed wins, 26 ties -> not kept by the sign rule, kept by dominance
+    assert not v(rows(3), dom=False)["cheaper"]
+    d3 = v(rows(3))
+    assert d3["cheaper"] and d3["kept_by"] == "dominant" and not d3["worse"] and d3["why_not_cheaper"] == [], d3
+    assert v(rows(2))["cheaper"] and not v(rows(1))["cheaper"]
+    assert v(rows(6))["kept_by"] == "sign"  # the sign path is checked first and unchanged
+    # a confirmed loss (even 1%) or a noisy task blocks the dominant path
+    rs = rows(3)
+    rs[10]["cand"] = _arm(101.0, 80.0)
+    rs[10]["confirm"] = {"first": "cand", "inc": _arm(100.0, 100.0), "cand": _arm(101.0, 80.0)}
+    assert not v(rs)["cheaper"], v(rs)
+    rs = rows(3)
+    rs[10]["cand"] = _arm(95.0, 80.0)
+    rs[10]["confirm"] = {"first": "cand", "inc": _arm(100.0, 100.0), "cand": _arm(100.0, 80.0)}
+    assert se.paired_stats(rs)["noisy"] == 1 and not v(rs)["cheaper"]
+    # wins without a confirmation pass, tiny wins (mean gain < 0.5%), a slower pruner: not kept
+    assert not v(rows(3, confirm=False))["cheaper"]
+    assert not v(rows(2, f=0.99))["cheaper"]
+    slow = v(rows(3, wall=1.6))
+    assert not slow["cheaper"] and any("wall" in w for w in slow["why_not_cheaper"]), slow
+    # a task without a paired cost blocks it too
+    rs = rows(3)
+    rs[10]["cand"] = {**rs[10]["cand"], "rlimit": None}
+    assert se.paired_stats(rs)["n_undefined"] == 1 and not v(rs)["cheaper"]
+    # gating by round
+    assert not loop.superopt_dominant_applies(None) and not loop.superopt_dominant_applies(2)
+    assert loop.superopt_dominant_applies(3) and loop.SUPEROPT_DOMINANT_FROM_ROUND == 3
 
 
 def test_broadcast_use_and_compute_rules():

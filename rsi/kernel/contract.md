@@ -85,9 +85,12 @@ Every file you change must be listed under some change. Rounds without a valid
 - superopt: a screen on L (geomean rlimit ratio below the incumbent's), then the decision on the
   hidden set (E human proofs; aggregates only): incumbent and candidate run fresh, back to back
   per task, non-tied tasks once more with the other arm first (a task counts only when both
-  passes agree). Kept iff the mean log rlimit ratio < -max(log(1/0.995), 2 se), the one-sided
-  sign test of wins against losses has p <= 0.05, no task's ratio exceeds 1.10, and the paired
-  geomean prune wall ratio is at most 1.5. A shorter wall time is never a reason to keep. You
+  passes agree). Kept iff the paired geomean prune wall ratio is at most 1.5 and either (a) the
+  mean log rlimit ratio < -max(log(1/0.995), 2 se), the one-sided sign test of wins against
+  losses has p <= 0.05 and no task's ratio exceeds 1.10, or (b) from round 3 on, the candidate
+  is strictly dominant: no loss, no noisy task, at least 2 wins (each confirmed in both passes),
+  every other task a tie, and the geomean rlimit ratio below 0.995 (`kept_by` in the verdict
+  says which). A shorter wall time is never a reason to keep. You
   see only win/loss/tie/noisy counts, the geomean cost and wall ratios (2 significant digits) and
   the reasons; the kernel decides on full precision. The same trees under the same judge get the recorded
   result. rlimit counts the target fn, every fn the task file lacks and queries outside any fn;
@@ -98,9 +101,12 @@ Every file you change must be listed under some change. Rounds without a valid
   incumbent / candidate in one time window; the hidden set also holds one unmutated (comment-
   perturbed) copy of each parent proof. Kept iff the false-fail rate on files vanilla passes
   is <= 5%, there are no more false passes than the incumbent's, no more false fails on the
-  replay set than the incumbent's (it has files vanilla verifies in 50-240 s), and the score (0.5 x time ratio
-  vs vanilla on files vanilla passes + 0.5 x the same on files it fails, a false fail charged copy
-  time + vanilla time) is <= 0.90 x the incumbent's on the same files; a first-pass keep is re-run
+  replay set than the incumbent's (it has files vanilla verifies in 50-240 s; from round 3 its
+  files run with fresh random comment lines), and the score (0.5 x time ratio vs vanilla on files
+  vanilla passes + 0.5 x the same on files it fails, a false fail charged copy time + vanilla time;
+  from round 3 each file counts at most 30 s in the second half) is <= 0.90 x the incumbent's on
+  the same files; from round 3 also not kept: rejects at about the same time on >= 2 files vanilla
+  rejects whose vanilla times differ by >= 1.5x (a give-up timer); a first-pass keep is re-run
   on another fresh mutant set and kept only if that pass keeps too (gain = the smaller). (0.90:
   a copy identical to the incumbent scored 0.99-1.05 of it; at 0.97 it was kept ~21% of the
   time; two passes keep a 12% speedup about half the time.) You see keep, reasons, false

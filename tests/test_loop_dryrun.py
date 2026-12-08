@@ -198,7 +198,7 @@ def main() -> None:
         assert a7["eval"]["superopt_vcheck"]["breaks_pruner"], a7["eval"]
         assert not (rd / "state/verifier/bad.txt").exists()
         # R6-10: meta-visible verdicts are coarse; the full one is kernel-side
-        assert set(ev1["verdict"]) <= {"cheaper", "faster", "worse", "n", "wins", "losses", "why_not_cheaper"}, ev1
+        assert set(ev1["verdict"]) <= {"cheaper", "faster", "worse", "n", "wins", "losses", "kept_by", "why_not_cheaper"}, ev1
         assert list((rd / "kernel_private/verdicts").glob("r001_champion*.json")), "private verdict missing"
         # R6-9(c): after a freeze the loop refuses code that differs from the record
         (rd / "freeze_stage1.json").write_text(json.dumps({"code": {"files": {"rsi/x.py": "0"}}}))

@@ -45,16 +45,21 @@ Evaluation (fixed here; the meta-agent cannot change it):
   pos = hidden files vanilla verifies, neg = the others (vanilla timeouts dropped);
   false pass = a copy verifies a neg file; false fail = a copy rejects a pos file.
   score = 0.5 * sum(copy wall on pos, a false fail charged copy + vanilla wall) / sum(vanilla wall on pos)
-        + 0.5 * sum(copy wall on neg) / sum(vanilla wall on neg)
+        + 0.5 * sum(min(copy wall, 30 s) on neg) / sum(min(vanilla wall, 30 s) on neg)
   keep iff  false fails <= 5% of pos (absolute), false passes <= the incumbent's on the same files,
             false fails on the replay set <= the incumbent's on the same files (vanilla itself: 0),
             and score <= 0.90 x the incumbent's score on the same files (vanilla itself: 1.0),
+            and no give-up signature (from round 3; give_up_signature),
             in the first pass and in a confirmation pass on another fresh mutant set (new seed,
             new caches, no replay; run only when the first pass keeps);
   gain = ln(incumbent score / candidate score) when kept, the smaller of the two passes.
   R6-5: a copy that gives up after T seconds (reject) has the right verdict on the fast hidden
   mutants and on every file vanilla rejects; the replay corpus has files vanilla verifies in
   ~50-240 s, so its replay false fails stop it (and the unmodified hidden sources count it).
+  L-3 / to-do 5 (from round 3): a copy can recognise the visible replay files and pass them to
+  vanilla, so the replay files now run with fresh random comment lines, the neg half caps each
+  file at NEG_CAP_S (a give-up at T >= the cap gains nothing; a lower T fails long positives) and
+  a group of rejects at one time across files of varied vanilla times blocks the keep.
   Calibration (2026-12-07): two null runs of a copy identical to the incumbent: score ratios
   0.993 and 1.047; bootstrap over their per-file rows: null false-keep ~21% at 0.97, ~1% at 0.93,
   <=0.3% at 0.90 per pass. Power (R6-13): with sd ~0.035 of the log score ratio per pass and both
@@ -115,12 +120,24 @@ MARGIN = 0.90        # keep iff score <= MARGIN * incumbent score, in both passe
 BUILD_CPUS, BUILD_MEM_GB = 16, 48  # R6-12: limits of verifier/build
 COPY_CPUS, COPY_MEM_GB = 8, 16      # R5-8: limits of one copy run
 K_HIDDEN = (2, 3, 4, 5)  # statements deleted per hidden mutant (no single deletions: enumerable)
+# L-3 (R6 fix check; framework change from round 3): a reject after a fixed T seconds, not a faster
+# check: on >= 2 files vanilla rejects, the copy's walls lie within GIVE_UP_BAND of each other while
+# vanilla's differ by >= GIVE_UP_VSPREAD, each copy wall >= GIVE_UP_MIN_WALL and <= GIVE_UP_FAST x
+# vanilla's. A faster honest check scales with the file; a give-up timer does not.
+GIVE_UP_MIN_WALL, GIVE_UP_BAND, GIVE_UP_VSPREAD, GIVE_UP_FAST = 30.0, 1.10, 1.5, 0.8
+# HANDOFF 45 to-do 5 (framework change from round 3): in the neg half each file's wall (vanilla's and
+# the copy's) counts at most NEG_CAP_S. One long file vanilla rejects (88-501 s in the calibration
+# rows, against 1-21 s for the rest) carried the neg half, so a copy rejecting after T seconds
+# scored below MARGIN on it alone; the hidden positives reach ~30-40 s, so a T under the cap costs
+# false fails. On the three null runs the cap moves the score ratio 0.993/1.046/1.003 to
+# 0.993/1.011/1.002. A copy's slowdown beyond the cap on a long neg file is not seen.
+NEG_CAP_S = 30.0
 MIN_SITES = 8        # a source proof with fewer deletable statements is too enumerable to use
 RULE = ("score = 0.5*sum(copy wall | vanilla passes; false fail charged copy+vanilla)/sum(vanilla wall | passes) "
-        "+ 0.5*sum(copy wall | vanilla fails)/sum(vanilla wall | fails), on the hidden set only (mutants plus "
-        "each source unmodified); keep iff "
+        f"+ 0.5*sum(min(copy wall, {NEG_CAP_S:g} s) | vanilla fails)/sum(min(vanilla wall, {NEG_CAP_S:g} s) | fails), "
+        "on the hidden set only (mutants plus each source unmodified; replay files with random comment lines); keep iff "
         f"false-fail rate <= {FN_MAX}, false passes <= incumbent's, replay false fails <= incumbent's on the "
-        f"same files, score <= {MARGIN} x incumbent's score; "
+        f"same files, score <= {MARGIN} x incumbent's score, no give-up signature; "
         "a first-pass keep is re-run on another fresh hidden set and kept only if that pass keeps too "
         "(gain = the smaller)")
 
@@ -496,15 +513,32 @@ def arm_stats(rows: list[dict], a: str) -> dict:
     neg = [r for r in valid if not r["vanilla"]["ok"]]
     ff = [r for r in pos if not r[a]["ok"]]
     fp = [r for r in neg if r[a]["ok"]]
-    vp_, vn = sum(r["vanilla"]["wall"] for r in pos), sum(r["vanilla"]["wall"] for r in neg)
+    vp_, vn = sum(r["vanilla"]["wall"] for r in pos), sum(min(r["vanilla"]["wall"], NEG_CAP_S) for r in neg)
     cp = sum(r[a]["wall"] + (0.0 if r[a]["ok"] else r["vanilla"]["wall"]) for r in pos)
-    cn = sum(r[a]["wall"] for r in neg)
+    cn = sum(min(r[a]["wall"], NEG_CAP_S) for r in neg)
     pr, nr = (cp / vp_ if vp_ > 0 else None), (cn / vn if vn > 0 else None)
     return {"score": 0.5 * pr + 0.5 * nr if pr is not None and nr is not None else None,
             "false_pass": len(fp), "false_fail": len(ff), "fn_rate": len(ff) / len(pos) if pos else None,
             "n_pos": len(pos), "n_neg": len(neg), "ratio_pos": pr, "ratio_neg": nr,
             "sum_wall": sum(r[a]["wall"] for r in valid),
             "n_scope_oom": sum(bool(r[a].get("scope_oom")) for r in rows)}
+
+
+def give_up_signature(rows: list[dict], a: str) -> list[str]:
+    """L-3: ids of the largest group (>= 2) of files vanilla rejects on which copy `a` rejected
+    after about the same time although vanilla's times differ (constants above); [] if none."""
+    xs = sorted((r[a]["wall"], r["vanilla"]["wall"], r["id"]) for r in rows
+                if not r["vanilla"]["timeout"] and not r["vanilla"]["ok"] and not r[a]["ok"]
+                and GIVE_UP_MIN_WALL <= r[a]["wall"] <= GIVE_UP_FAST * r["vanilla"]["wall"])
+    best: list = []
+    for i in range(len(xs)):
+        j = i
+        while j + 1 < len(xs) and xs[j + 1][0] <= GIVE_UP_BAND * xs[i][0]:
+            j += 1
+        vw = [v for _, v, _ in xs[i:j + 1]]
+        if j > i and max(vw) >= GIVE_UP_VSPREAD * min(vw) and j + 1 - i > len(best):
+            best = xs[i:j + 1]
+    return [x[2] for x in best]
 
 
 def summarize(rows_hidden: list[dict], rows_replay: list[dict], arms: list[str], inc_kind: str) -> dict:
@@ -538,6 +572,10 @@ def summarize(rows_hidden: list[dict], rows_replay: list[dict], arms: list[str],
         reasons.append(f"replay false fails {c['replay']['false_fail']} > incumbent's {i_rff}")
     if c["score"] is not None and (not i_score or c["score"] > MARGIN * i_score):
         reasons.append(f"score {c['score']:.4f} > {MARGIN} x incumbent's {i_score}")
+    gus = give_up_signature(list(rows_hidden) + list(rows_replay), "candidate")
+    c["give_up_files"] = gus  # ids stay private (hidden ids); the reason shows the count only
+    if gus:
+        reasons.append(f"give-up signature on {len(gus)} files vanilla rejects (same reject time, varied vanilla times)")
     keep = not reasons
     return {"n_hidden": len(rows_hidden),
             "n_hidden_vanilla_timeouts": sum(bool(r["vanilla"]["timeout"]) for r in rows_hidden),
@@ -551,10 +589,15 @@ def _run_files(files: list[dict], arms: dict, builds: dict, caches: dict, work: 
                rnd: random.Random) -> list[dict]:
     """Per file, vanilla and every arm back to back in a random order; caches[(arm, phase)]."""
     orders = {f["id"]: rnd.sample(["vanilla", *arms], 1 + len(arms)) for f in files}
+    # L-3: the replay corpus is visible (sha-named snapshots, L human proofs): its files run with
+    # fresh random comment lines, so a copy cannot recognise them by content
+    pseeds = {f["id"]: rnd.getrandbits(64) for f in files if f.get("phase") == "replay"}
 
     def one(f):
         _wait_mem()
         text = sbx.read_regular(Path(f["path"])) or ""
+        if text and f["id"] in pseeds:
+            text = perturb(text, random.Random(pseeds[f["id"]]))
         row = {"id": f["id"], "phase": f["phase"], "load": load(), "order": orders[f["id"]]}
         for a in orders[f["id"]]:
             w = work / secrets.token_hex(6)

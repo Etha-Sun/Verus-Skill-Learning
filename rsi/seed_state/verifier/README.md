@@ -26,7 +26,11 @@ Evaluation (kernel/verifier_eval.py): replay corpus (visible) + fresh hidden mut
 proofs you never see (one half of a kernel-private split; 2-5 proof statements deleted, random
 comments inserted; only aggregates are shown). The copy runs capped at 8 cores and 16 GB.
 score = 0.5 x (copy time / vanilla time on files vanilla passes) + 0.5 x (same on files vanilla
-fails), a false fail charged copy time + vanilla time. Kept iff the false-fail rate on files
+fails, each file counted at most 30 s on both sides), a false fail charged copy time + vanilla
+time. Not kept either when the copy rejects >= 2 files vanilla rejects at about the same time
+although vanilla's times on them differ by >= 1.5x (a give-up timer). Replay files run with fresh
+random comment lines. (The 30 s cap, the give-up check and the comment lines apply from round 3.)
+Kept iff the false-fail rate on files
 vanilla passes is <= 5%, there are no more false passes than the incumbent has, and the score is
 <= 0.90 x the incumbent's on the same files, in the first pass and again in a confirmation pass
 on another fresh mutant set (run only when the first pass keeps; gain = the smaller of the two).

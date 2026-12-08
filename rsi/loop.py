@@ -500,14 +500,29 @@ SUPEROPT_WORST_KEEP = 1.10   # cheaper: no task's (confirmed) cost ratio above t
 SUPEROPT_WORST_OK = 1.05     # not worse (verifier-only check): no task above this
 SUPEROPT_WALL_MAX = 1.5      # cheaper: paired gm prune-wall ratio at most this (R6-7: no slowdown guard
                              # was left after the 'faster' path went; the study's aim is a faster chain)
+# decision 46 (framework change, from round 3 on): a second way to 'cheaper', strict dominance on
+# the hidden set. The pruner's output is deterministic (decision 43), so a confirmed win is a real
+# cheaper proof of an unseen task; the sign test only demanded >= 5 changed tasks, which no fix
+# confined to the deadline-killed tasks (2 of 29 under the seed pruner) can give, and pushed the
+# meta-agent toward changing outputs on tasks the incumbent already finishes.
+SUPEROPT_DOMINANT_MIN_WINS = 2
+SUPEROPT_DOMINANT_FROM_ROUND = 3
+SUPEROPT_TIE_REL = se.TIE_REL  # a task within this of 1 is a tie (superopt_eval)
 
 
-def superopt_verdict(summ: dict, rule: dict) -> dict:
+def superopt_dominant_applies(r: int | None) -> bool:
+    return bool(r) and r >= SUPEROPT_DOMINANT_FROM_ROUND
+
+
+def superopt_verdict(summ: dict, rule: dict, dominant: bool = False) -> dict:
     """Keep rule on a paired summary (cand vs inc, same window, confirmation pass). se =
     max(observed, calibrated) standard error of the mean log cost ratio.
     cheaper: mean log ratio < -max(log(1/(1-MIN_GAIN)), k*se), one-sided sign test of confirmed
       wins against confirmed losses <= sign_alpha (decision 42), and no task's ratio above
-      SUPEROPT_WORST_KEEP;
+      SUPEROPT_WORST_KEEP; or, with `dominant` (decision 46, from SUPEROPT_DOMINANT_FROM_ROUND):
+      no confirmed loss, no noisy or undefined task, every win confirmed in both passes, at least
+      SUPEROPT_DOMINANT_MIN_WINS wins and mean log ratio < -log(1/(1-MIN_GAIN));
+      both ways also need the prune-wall guard;
     worse (a new verifier copy under the same pruner): point estimate above log 1.002, more
       confirmed losses than wins, or a task above SUPEROPT_WORST_OK. Magnitude-bound on
       purpose (R5-1: a bound in units of the observed se let 3 of 29 tasks get 1000x costlier).
@@ -531,20 +546,37 @@ def superopt_verdict(summ: dict, rule: dict) -> dict:
         why.append("sign test of wins against losses not passed")
     if mx is None or mx > math.log(SUPEROPT_WORST_KEEP):
         why.append(f"a task above x{SUPEROPT_WORST_KEEP}")
-    if wall is None or wall > SUPEROPT_WALL_MAX:
+    wall_bad = wall is None or wall > SUPEROPT_WALL_MAX
+    if wall_bad:
         why.append(f"prune wall above x{SUPEROPT_WALL_MAX}")
-    cheaper = not why
+    dom = []
+    if dominant:
+        if losses or p.get("noisy") or p.get("n_undefined"):
+            dom.append("not dominant: a confirmed loss, a noisy task or a task without a paired cost")
+        if wins < SUPEROPT_DOMINANT_MIN_WINS:
+            dom.append(f"not dominant: fewer than {SUPEROPT_DOMINANT_MIN_WINS} confirmed wins")
+        if (p.get("n_confirm_pass") or 0) < wins:
+            dom.append("not dominant: a win without a confirmation pass")
+        if mx is None or mx > math.log(1 + SUPEROPT_TIE_REL):
+            dom.append("not dominant: a task costlier than the tie tolerance")
+        if not lc < -math.log(1 / (1 - SUPEROPT_MIN_GAIN)):
+            dom.append("not dominant: mean cost ratio not below 0.995")
+    by_sign = not why
+    by_dom = bool(dominant and not dom and not wall_bad)
+    cheaper = by_sign or by_dom
     worse = (lc > math.log(1.002) or losses > wins or mx is None or mx > math.log(SUPEROPT_WORST_OK))
     return {"cheaper": bool(cheaper), "faster": False, "worse": bool(worse), "n": n, "sign_p": sp,
             "wins": wins, "losses": losses, "max_log": mx, "log_cost": round(lc, 5), "se": round(se, 5), "k": k,
-            "wall_ratio": wall, "why_not_cheaper": why}
+            "wall_ratio": wall, "dominant_path": bool(dominant),
+            "kept_by": "sign" if by_sign else ("dominant" if by_dom else None),
+            "why_not_cheaper": [] if cheaper else why + dom}
 
 
 def coarse_verdict(v: dict) -> dict:
     """R6-3/R6-10: the meta-visible form of a verdict on the hidden set: booleans, counts of wins
     and losses (already in the visible summary) and the reasons; the full-precision verdict is
     kept in RUN/kernel_private/verdicts."""
-    return {k: v.get(k) for k in ("cheaper", "faster", "worse", "n", "wins", "losses", "why_not_cheaper")}
+    return {k: v.get(k) for k in ("cheaper", "faster", "worse", "n", "wins", "losses", "kept_by", "why_not_cheaper")}
 
 
 def eval_superopt(wt: Path, ad: Path, start: dict, verifier: Path, pruner_changed: bool,
@@ -604,7 +636,7 @@ def eval_superopt(wt: Path, ad: Path, start: dict, verifier: Path, pruner_change
     full = se.hidden_full_summary(hd)  # R6-10: decide on full precision, never on the rounded summary
     if not full:
         return {**res, "why": "full-precision hidden summary missing (kernel_private)"}
-    v = superopt_verdict(full, rule)
+    v = superopt_verdict(full, rule, dominant=superopt_dominant_applies(start.get("round")))
     keep = v["cheaper"]
     # R6-3: a pruner that fails or breaks rules on the hidden set but not on L, or wins the L
     # screen and loses on the hidden set, is flagged for a human look (details kernel-side)
