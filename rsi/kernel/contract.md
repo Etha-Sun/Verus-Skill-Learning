@@ -73,6 +73,11 @@ material. Specifications are frozen; verify_proof / the trust-escape scan apply 
 Every file you change must be listed under some change. Rounds without a valid
 `ROUND.json` are discarded.
 
+Your session ends with your final answer. Background commands still running then are not
+waited for: once your transcript has been quiet for 10 minutes after an answer, the kernel
+stops the sandbox and everything in it (from round 4). Finish or stop your benchmarks before
+you answer.
+
 ## Evaluation (kernel; you cannot change it)
 
 - Every arm is evaluated against the incumbents of the round start; a duel's two arms run one

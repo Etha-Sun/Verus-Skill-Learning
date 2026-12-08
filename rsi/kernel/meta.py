@@ -12,6 +12,14 @@ RUN/meta_calls.jsonl (tries, wall time, usage).
 
 Rate limits / transient failures: exponential backoff (5 min doubling, up to
 2 h between tries, 30 tries) without losing the round.
+
+After the answer (HANDOFF decision 47, from round 4): once the transcript holds a `result`
+event, a session that writes nothing for RESULT_GRACE_S more seconds is stopped (a background
+shell the meta-agent left behind keeps `claude -p` alive after its answer). A try counts as done
+when its transcript has a successful `result` event, whatever happens after it (a later turn that
+a background-task notice started may fail, e.g. on an expired OAuth token, without undoing the
+work the answer reported). The sandbox's OAuth credentials are a copy kept in step with the
+host's file in both directions (CredSync), not a single-file bind.
 """
 from __future__ import annotations
 
@@ -65,7 +73,7 @@ def project_slug(p: Path) -> str:
 # meta-agent could plant hooks / CLAUDE.md that run in the user's own sessions), had full
 # network, and took bind sources from the writable scratch dir (symlinks planted there were
 # followed on the next try). Now: a fresh per-try ~/.claude made by the kernel with only the
-# OAuth credentials file bound from the host, managed settings that deny the web tools (also
+# OAuth credentials from the host (since decision 47 a synced copy, not a bind), managed settings that deny the web tools (also
 # for nested `claude -p`), --unshare-net with an allowlist CONNECT proxy (netproxy.py), bind
 # sources only in a kernel dir the sandbox cannot see, a whitelisted environment, and one
 # claude process at a time (resource rule: shared quota with the study's own session).
@@ -75,6 +83,119 @@ PROXY_PORT = 18089
 FWD = Path(__file__).resolve().parent / "fwd.py"
 CALL_LOG = paths.RUN / "meta_calls.jsonl"
 LOCK = paths.RUN / "meta.lock"
+RESULT_GRACE_S = 600  # decision 47: quiet time after a `result` event before the session is stopped
+CRED = ".claude/.credentials.json"
+CRED_SYNC_S = 2.0  # decision 47: host <-> sandbox credentials sync interval
+CRED_MAX_AHEAD_MS = 7 * 86400 * 1000  # a sandbox token claiming a later expiry is not copied to the host
+
+
+def cred_read(p: Path) -> tuple[dict | None, float]:
+    """(parsed OAuth credentials file, expiresAt) or (None, 0.0) when missing or malformed."""
+    try:
+        if p.is_symlink() or not p.is_file():
+            return None, 0.0
+        d = json.loads(p.read_text())
+        o = d.get("claudeAiOauth")
+        e = o.get("expiresAt")
+        if isinstance(o.get("accessToken"), str) and isinstance(o.get("refreshToken"), str) \
+                and isinstance(e, (int, float)) and not isinstance(e, bool):
+            return d, float(e)
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None, 0.0
+
+
+def cred_write(p: Path, d: dict) -> None:
+    """Atomic 0600 write (temp file in the same dir, then rename), like Claude Code's own."""
+    import tempfile
+    fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=".cred.")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(d, f)
+        os.replace(tmp, p)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+class CredSync:
+    """Decision 47: the sandbox gets its own copy of the host's OAuth credentials (in the
+    kernel-made ~/.claude, a bound dir, so its own atomic rewrites work) and the kernel keeps
+    the two in step: the copy with the later expiresAt wins. A single-file bind kept the
+    inode of the file at sandbox start; the host's Claude processes replace the file on a token
+    refresh and the refresh token rotates, so a long session's refresh failed (r001 try 1,
+    r003 try 1). Sandbox -> host only for the same account and a plausible expiry. Only
+    directions and expiry times are logged, never file contents."""
+
+    def __init__(self, host: Path, box: Path, log: Path, interval: float = CRED_SYNC_S):
+        import threading
+        self.host, self.box, self.log, self.interval = host, box, log, interval
+        self._stop, self._seen = threading.Event(), None
+        self._t = threading.Thread(target=self._run, daemon=True)
+
+    def _note(self, msg: str) -> None:
+        with self.log.open("a") as f:
+            f.write(json.dumps({"t": round(time.time(), 1), "event": msg}) + "\n")
+
+    def _sig(self):
+        out = []
+        for p in (self.host, self.box):
+            try:
+                s = p.stat()
+                out.append((s.st_ino, s.st_mtime_ns, s.st_size))
+            except OSError:
+                out.append(None)
+        return tuple(out)
+
+    def step(self) -> str | None:
+        sig = self._sig()
+        if sig == self._seen:
+            return None
+        self._seen = sig
+        h, he = cred_read(self.host)
+        b, be = cred_read(self.box)
+        moved = None
+        if h is not None and he > be:
+            cred_write(self.box, h)
+            moved = "host->sandbox"
+        elif b is not None and h is not None and be > he:
+            ho, bo = h["claudeAiOauth"], b["claudeAiOauth"]
+            same = all(ho.get(k) == bo.get(k) for k in ("accountUuid", "organizationUuid", "subscriptionType"))
+            if not same or set(h) != set(b):
+                moved = "refused sandbox->host: other account or fields"
+            elif be > time.time() * 1000 + CRED_MAX_AHEAD_MS:
+                moved = "refused sandbox->host: implausible expiry"
+            else:
+                cred_write(self.host, b)
+                moved = "sandbox->host"
+        if moved:
+            self._seen = self._sig()
+            self._note(f"{moved} (expiresAt host {int(he)} sandbox {int(be)})")
+        return moved
+
+    def _run(self) -> None:
+        while not self._stop.wait(self.interval):
+            try:
+                self.step()
+            except Exception as e:  # never take the session down
+                self._note(f"sync error {type(e).__name__}")
+
+    def __enter__(self):
+        self._t.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        self._t.join(timeout=30)
+        try:
+            self.step()  # the sandbox may have refreshed last
+        except Exception as e:
+            self._note(f"sync error {type(e).__name__}")
+        return False
 
 
 def kernel_dir(scratch: Path) -> Path:
@@ -92,6 +213,9 @@ def fresh_home(kd: Path) -> Path:
     h.mkdir()
     (h / ".claude").mkdir()
     (h / ".claude/settings.json").write_text(json.dumps(MANAGED))
+    c, _ = cred_read(CLAUDE_HOME / CRED)
+    if c is not None:  # decision 47: the sandbox's own copy, kept in step by CredSync
+        cred_write(h / CRED, c)
     cj = CLAUDE_HOME / ".claude.json"
     d = json.loads(cj.read_text()) if cj.exists() else {}
     keep = {k: d[k] for k in ("oauthAccount", "userID", "hasCompletedOnboarding", "lastOnboardingVersion",
@@ -111,12 +235,11 @@ def sandbox(state: Path, scratch: Path, ro: list[Path]) -> list[str]:
     out = sbx.base(net=False) + ["--tmpfs", "/tmp", "--overlay-src", "/etc", "--tmp-overlay", "/etc",
                                  "--ro-bind", str(kd / "managed-settings.json"),
                                  "/etc/claude-code/managed-settings.json"]
-    # a kernel-made ~/.claude; only the OAuth credentials come from the host (rewritten in
-    # place on token refresh)
+    # a kernel-made ~/.claude; only the OAuth credentials come from the host: a copy in it, kept
+    # in step with the host's file by CredSync (decision 47; the host replaces the file on a
+    # token refresh, so a single-file bind would keep the old inode)
     out += ["--bind", str(h / ".claude"), str(ch / ".claude"), "--bind", str(h / ".claude.json"),
             str(ch / ".claude.json")]
-    if (ch / ".claude/.credentials.json").is_file():
-        out += ["--bind", str(ch / ".claude/.credentials.json"), str(ch / ".claude/.credentials.json")]
     out += ["--bind", (kd / "proxy_sock_path").read_text(), "/tmp/.claude_proxy.sock"]
     # R4 F13: only the claude install under ~/.local (not other agents' state there)
     out += sbx.ro(ch / ".local/bin", ch / ".local/share/claude", ch / "software/claude-code", paths.NODE.resolve(), paths.CACHE / "rustup",
@@ -138,12 +261,62 @@ def claude_env(scratch: Path) -> dict:
     return env
 
 
+def wait_with_result_grace(p: subprocess.Popen, transcript: Path | None, timeout_s: float,
+                           grace_s: float = RESULT_GRACE_S, poll_s: float = 5.0) -> tuple[int, bool]:
+    """Wait for `p` (decision 47). Killed at timeout_s (rc -9). Once `transcript` holds a
+    stream-json `result` event, `p` is killed when the transcript has not grown for grace_s
+    seconds. Returns (rc, stopped_after_result)."""
+    t0 = last_change = time.monotonic()
+    seen, pos, buf, size = False, 0, b"", -1
+    while True:
+        try:
+            return p.wait(timeout=poll_s), False
+        except subprocess.TimeoutExpired:
+            pass
+        now = time.monotonic()
+        if now - t0 > timeout_s:
+            p.kill()
+            p.wait()
+            return -9, False
+        if transcript is None:
+            continue
+        try:
+            s = transcript.stat().st_size
+        except OSError:
+            continue
+        if s != size:
+            size, last_change = s, now
+            if not seen:
+                with transcript.open("rb") as f:
+                    f.seek(pos)
+                    chunk = f.read()
+                pos += len(chunk)
+                lines = (buf + chunk).split(b"\n")
+                buf = lines.pop()
+                for l in lines:
+                    if b'"result"' not in l:
+                        continue
+                    try:
+                        e = json.loads(l)
+                    except ValueError:
+                        continue
+                    if isinstance(e, dict) and e.get("type") == "result":
+                        seen = True
+        elif seen and now - last_change > grace_s:
+            p.kill()
+            p.wait()
+            return 0, True
+
+
 def run_sandboxed(cmd_tail: list[str], state: Path, scratch: Path, ro: list[Path], *, stdout, stderr,
-                  timeout_s: int, nested: list | None = None) -> tuple[int, list[str]]:
+                  timeout_s: int, nested: list | None = None, transcript: Path | None = None,
+                  grace_s: float = RESULT_GRACE_S, info: dict | None = None) -> tuple[int, list[str]]:
     """One sandboxed Claude-capable process under the global meta lock, with the
     allowlist proxy up. Returns (rc, denied CONNECT targets). `nested`: receives the paths of
     copies (in the kernel dir) of session transcripts that nested claude processes persisted
-    in the per-try ~/.claude (R4 F6: scanned like the main transcript)."""
+    in the per-try ~/.claude (R4 F6: scanned like the main transcript). `transcript`: the
+    stream-json file `stdout` writes to; with it, a process still alive grace_s after its
+    `result` is stopped (decision 47; info["stopped_after_result"] = True, rc 0)."""
     import fcntl
     from .netproxy import AllowProxy
     (scratch / "tmp").mkdir(parents=True, exist_ok=True)
@@ -158,11 +331,13 @@ def run_sandboxed(cmd_tail: list[str], state: Path, scratch: Path, ro: list[Path
         try:
             with AllowProxy(sd / "s", kd / "proxy.log") as px:
                 cmd = sandbox(state, scratch, ro) + cmd_tail
-                try:
-                    rc = subprocess.run(cmd, stdout=stdout, stderr=stderr, env=claude_env(scratch),
-                                        timeout=timeout_s).returncode
-                except subprocess.TimeoutExpired:
-                    rc = -9
+                if stdout is subprocess.PIPE:  # nothing reads it here (only rc is returned)
+                    stdout = subprocess.DEVNULL
+                with CredSync(CLAUDE_HOME / CRED, kd / "claude_home" / CRED, kd / "cred_sync.log"):
+                    p = subprocess.Popen(cmd, stdout=stdout, stderr=stderr, env=claude_env(scratch))
+                    rc, stopped = wait_with_result_grace(p, transcript, timeout_s, grace_s)
+                if info is not None:
+                    info["stopped_after_result"] = stopped
                 return rc, list(px.denied)
         finally:
             shutil.rmtree(sd, ignore_errors=True)
@@ -177,6 +352,28 @@ def run_sandboxed(cmd_tail: list[str], state: Path, scratch: Path, ro: list[Path
             # the per-try ~/.claude (account metadata, session files) is not kept where later
             # rounds of the meta-agent could read it
             shutil.rmtree(kd / "claude_home", ignore_errors=True)
+
+
+def session_outcome(text: str) -> dict:
+    """The `result` events of one try's stream-json transcript (decision 47): `answer` is the
+    first successful one (the session's answer; later ones answer background-task notices),
+    `usage` comes from the last one (cumulative), `errors_after` counts failed ones after the
+    answer."""
+    res = []
+    for l in text.splitlines():
+        try:
+            e = json.loads(l)
+        except ValueError:
+            continue
+        if isinstance(e, dict) and e.get("type") == "result":
+            res.append(e)
+    ok = [i for i, e in enumerate(res) if not e.get("is_error")]
+    last = res[-1] if res else {}
+    return {"n_results": len(res),
+            "answer": res[ok[0]].get("result") if ok else None, "has_answer": bool(ok),
+            "last_result": last.get("result"), "last_is_error": bool(last.get("is_error")) if res else True,
+            "errors_after": sum(1 for e in res[ok[0] + 1:] if e.get("is_error")) if ok else 0,
+            "usage": {k: last.get(k) for k in ("num_turns", "duration_ms", "total_cost_usd", "usage")} if res else {}}
 
 
 def call(prompt: str, state: Path, scratch: Path, ro: list[Path], log_prefix: Path, *,
@@ -195,27 +392,25 @@ def call(prompt: str, state: Path, scratch: Path, ro: list[Path], log_prefix: Pa
         tr = log_prefix.with_name(f"{log_prefix.name}.{stamp}.try{attempt}.jsonl")
         transcripts.append(str(tr))
         t0 = time.monotonic()
+        info: dict = {}
         with tr.open("w") as out, tr.with_suffix(".stderr").open("w") as err:
             rc, dn = run_sandboxed(tail, state, scratch, ro, stdout=out, stderr=err, timeout_s=timeout_s,
-                                   nested=nested)
+                                   nested=nested, transcript=tr, info=info)
         denied += dn
         wall = time.monotonic() - t0
-        result, is_error, usage = None, True, {}
         text = sbx.read_regular(tr, 200_000_000) or ""
-        for l in text.splitlines():
-            try:
-                e = json.loads(l)
-            except ValueError:
-                continue
-            if isinstance(e, dict) and e.get("type") == "result":
-                result, is_error = e.get("result"), bool(e.get("is_error"))
-                usage = {k: e.get(k) for k in ("num_turns", "duration_ms", "total_cost_usd", "usage")}
+        so = session_outcome(text)
+        result, is_error, usage = so["last_result"], so["last_is_error"], so["usage"]
         limited = bool(re.search(r"rate.?limit|usage limit|overloaded|429|529|quota", text[-5000:], re.I))
         base = {"wall_s": round(wall, 1), "tries": attempt, "total_wall_s": round(time.monotonic() - t_all, 1),
                 "transcript": str(tr), "transcripts": transcripts + nested, "nested_transcripts": nested,
-                "usage": usage, "denied": denied[:20]}
-        if rc == 0 and not is_error and result is not None:
-            res = {"ok": True, "result": result, **base}
+                "usage": usage, "denied": denied[:20], "rc": rc,
+                "stopped_after_result": bool(info.get("stopped_after_result")),
+                "n_results": so["n_results"], "errors_after_answer": so["errors_after"]}
+        # decision 47: a successful answer ends the try, whatever the later notice turns or the
+        # exit code do (before round 4: rc == 0 and the last result successful)
+        if so["has_answer"]:
+            res = {"ok": True, "result": so["answer"], **base}
             break
         # a session that did work but ended with an error still left its edits; caller decides
         if not limited and wall > 600 and attempt >= 2:
