@@ -28,6 +28,7 @@
 - 停下后重跑 `start_loop_stage2.sh` 即可续跑（中断的一轮会从 eval_partial 接着做）。
 - 待办见决定 45、46。
 - 2026-12-08 04:48 放了 `RUN/STOP`，r002 跑完后循环于 07:15 停下（rc=0）。决定 46 的改动已落地（4812bff），在 `framework_changes.jsonl` 登记，files_sha b2093e0bf2fa1058，第 3 轮起生效。07:16 删掉 STOP 重启，r003 已开始，brief 已注入。
+- **2026-12-08 08:47 又放了 `RUN/STOP`**：r003 卡住（决定 47），处理后 r003 继续跑。r003 跑完后循环会停下，然后运行 `RUN/scripts/apply_decision47.sh` 落地决定 47（第 4 轮起生效），再删 STOP、重启。
 - 进度：r001 剪枝器回退；r002 剪枝器按原规则保留（隐藏集 11 赢 0 输 18 平，代价几何平均比 0.93；现任 L gm 0.762 → 0.574）。验证器、学习两臂还是种子。
 
 （更早的记录）（暂停前的记录）阶段 0 收尾 + 阶段 1 冒烟（2026-12-07 05:30 起）：42 个 episode 的基线 G0 正在跑（种子配置 cfg_0db52f8e289e21c0，12 并行，`RUN/scripts/run_baseline_g0.py`，日志 `RUN/episodes/baseline_g0.log`）；种子剪枝器在 L 上的评测在跑（`RUN/superopt/eval_954f6569c966bb21`）；它一出结果，元 agent 冒烟 2 轮自动开始（`RUN/scripts/start_loop_smoke.sh`，日志 `RUN/loop_smoke.log`）。基线没跑完时学习评测推迟、验证器评测等回放语料（决定 27）。之后：baseline.json、回放语料、阶段 1 审核（1–2 个审核者）、冻结、正式循环。
@@ -315,6 +316,30 @@
       - brief 812b735d 在 r003 开始时注入。07:16 重启，r003 的 start.json 里 round=3，新路径生效。
       - 落地脚本里的 `git push` 失败了，是手动补推、手动补登记的，原因见“失败过的尝试”。
     - 另记（待办 6）：r001 元 agent 第一次尝试跑了约 30 分钟后因 OAuth 过期失败，自动重试成功。再出现的话，重试前先检查认证状态。
+
+47. **第 4 轮起：元 agent 回答后沙箱静默 600 秒就停掉；有成功的回答就算这次尝试完成**（2026-12-08 08:42–09:00；起因是上层监督 08:42 自查发现 r003 卡住；在 `framework_changes.jsonl` 登记）：
+    - **事实**：
+      - r003 的元 agent（验证器轮）08:23 给出了成功的回答，但 claude -p 没退出。它留下一个后台 shell 在跑 `until ! pgrep -f "bench.py r3"; do sleep 10; done; ...`。`pgrep -f` 匹配到这个 shell 自己的命令行，循环永远不会结束，claude -p 就一直在等。之前它已经因为两条后台任务通知各多跑了一轮（每轮约 $0.06）。
+      - 08:44 我只杀了这个后台 shell 的进程组，没杀 claude -p：`meta.call` 只认 rc==0，杀 claude -p 会被判为失败、整次重跑。
+      - claude -p 被唤醒去处理这条通知，这一轮认证失败（"OAuth session expired and could not be refreshed"），最后一条 result 是 is_error，进程退出。按冻结代码，这次尝试被判为失败。
+      - 08:49 起了第 2 次尝试，在第 1 次留下的状态上继续：同一次 `meta.call` 内的重试不 reset。如果停掉循环再重启，这一臂的 phase 还是 created，会 reset 回起点、丢掉第 1 次的成果，所以没停。代价是多一次元 agent 会话（约 $7–10 的 Claude 额度、约 1 小时）。
+      - OAuth（待办 6 第二次出现）：宿主的 credentials 在 08:27 被别的进程刷新过（之后还有 7.7 小时才过期）。沙箱里的 claude 从 07:16 起一直用内存里的旧令牌，旧的刷新令牌已经被轮换，所以刷新失败。白名单代理没有拒绝过连接。第 2 次尝试重新读文件，认证正常。
+    - **改动（第 4 轮起）**：
+      - `meta.run_sandboxed`：transcript 里出现 result 事件后，只要 transcript 连续 `RESULT_GRACE_S` = 600 秒没有新输出，就停掉沙箱。做法是杀外层 bwrap；内层有 --die-with-parent，pid 命名空间里的进程全部结束，和原来的超时路径一样。
+      - `meta.call`：一次尝试只要有成功的 result 就算完成，不管之后的通知轮是否失败、退出码是什么。result 文本取第一个成功的 result（会话的回答），usage 取最后一个（累计值）。记录 rc、stopped_after_result、errors_after_answer。原来的判据是 rc==0 且最后一个 result 成功。
+      - contract.md 加一段：会话以回答结束；回答后静默 10 分钟，沙箱会被停掉；基准要在回答前跑完或停掉。
+      - 测试（`tests/test_sandbox_escapes.py` 新增 3 项）：
+        - 判定：成功回答之后的失败通知轮不算失败；没有成功回答的算失败。
+        - 普通进程上的宽限：回答后还在输出时不停；没有回答时不适用；超时照旧。
+        - 真沙箱：复现 r003 那个自匹配等待循环，外加一个 setsid 后台 shell，3 秒宽限后停掉，宿主上无残留。在 /tmp 副本上全部通过，其余 4 组测试也通过。
+    - **为什么取 600 秒、按静默计时**：回答之后的通知轮也会写 transcript（每轮几秒到几十秒），按静默计时就不会在通知轮中途停掉。回答之后的输出本来就不该再影响这一轮。
+    - **为什么这样判成功**：回答时 ROUND.json 已经写好，之后的通知轮失败不会撤销已有的改动。没有成功回答的情况（中途认证失败、限流）仍然重试，和以前一样。所以这里不再另加"重试前检查认证"（待办 6）。
+    - **不受影响**：judge hash 和 kernel_hash（meta.py、contract.md 都不在里面）。`learning_eval` 调用 `run_sandboxed` 时不传 transcript，行为不变。
+    - **实施**：
+      - 08:47 放了 STOP，r003 跑完后循环停下。
+      - `RUN/scripts/apply_decision47.sh` 依次：打补丁 `RUN/audit/decision47_r004.patch`；跑 5 组测试（含真沙箱，需要 meta.lock 空闲）；提交并用登录 HOME 推送；登记 effective_round 4。
+      - 然后删 STOP、重启。
+    - **补记决定 46 漏掉的一点**：`verifier_eval.py` 在 kernel_hash 的输入里，所以 kernel_hash 从 90109eb69717 变成了 fa9a1f251b1e。现任配置的 42 个基线 episode 本来就记在 865e70369775 下（冻结时已经不能复用，见决定 45），新增影响只有 2 个 episode。
 
 ## DeepSeek 预算（$100，研究开始时 USD 余额 466.06）
 
