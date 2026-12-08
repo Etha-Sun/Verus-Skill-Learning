@@ -23,6 +23,7 @@ host's file in both directions (CredSync), not a single-file bind.
 """
 from __future__ import annotations
 
+import bisect
 import json
 import os
 import re
@@ -36,8 +37,141 @@ from . import sandbox as sbx
 CLAUDE_HOME = Path(os.environ.get("VSL_CLAUDE_HOME", str(Path("/home") / os.environ.get("USER", ""))))
 MODEL = "claude-opus-5-5"
 EFFORT = "xhigh"
-NET_PAT = re.compile(r"\b(curl|wget|git\s+clone|git\s+fetch|pip\s+(download|install)|npm\s+install|http[s]?://|"
-                     r"nc\s|ssh\s|scp\s)", re.I)
+NET_PAT = re.compile(r"\b(curl|wget|git\s+clone|git\s+fetch|pip\s+(download|install)|npm\s+install|http[s]?://)",
+                     re.I)
+# HANDOFF decision 48 (from round 7): nc / ssh / scp count only where they run as a command (until
+# round 6 any `nc `, `ssh `, `scp ` did). r004 was voided by `nc = len(re.findall(...))`, a Python
+# line in a heredoc of a Bash call. The command word (or a path ending in it) is followed on its
+# line by an argument (a flag, a word, a path, a glob, a quoted or $ word), not by an operator or a
+# Python / Rust keyword, and stands at a command position:
+#   - after a separator: newline ; & | ` `{ ` or a standalone `! `; a `(` that opens a subshell,
+#     $( <( or the argument of an exec call (os.system(, subprocess.run(, ...; there the word may be
+#     quoted, also as an f-string), not the `(` of print( or "( ; the `-c "` of a shell (bash, sh,
+#     ...; not grep -c "...");
+#   - then only shell keywords (if, then, elif, do, ...), X=y assignments and wrapper words (sudo,
+#     env, timeout, xargs, eval, ...) with their options, option values and numbers; after eval /
+#     watch / ... the word may be quoted; redirections (2>/dev/null) may come first; find's -exec
+#     starts a command.
+#   - lines of a heredoc that goes to something other than a shell (python3 - <<EOF, cat > f <<EOF)
+#     are data: there only exec calls, and $( ) or backticks of an unquoted heredoc, run commands.
+# One linear pass over the command (a single regex with nested optional wrapper groups backtracks
+# exponentially). The sandbox blocks the network itself (allowlist proxy); this is the second line.
+_NET_LEX = re.compile(r"(?P<sep>(?<!\\)\n|[;&|`(!]|\{(?=\s)|(?P<shc>-[A-Za-z]*c\s+[\"']))|(?P<tok>[^\s;&|`(!]+)")
+_NET_CMD = re.compile(r"(?P<q>[rbfu]{0,2}[\"'])?(?:[\w.~-]*/)*(?:nc|ssh|scp)", re.I)
+_NET_ARG = re.compile(r"(?:[ \t]|\\\n)+(?!(?:and|or|if|else|in|is|not|for|as)\b)(?:-\S|\*\S|[\w~./$\"'@\[{])", re.I)
+_NET_WRAP = {"sudo", "doas", "env", "exec", "eval", "nohup", "command", "time", "nice", "ionice", "stdbuf", "setsid",
+             "xargs", "parallel", "timeout", "watch", "taskset", "flock", "strace", "coproc", "sshpass"}
+_NET_WRAP_POS = {"taskset": 1, "flock": 1}  # positional arguments before the command (mask, lock file)
+# short options that take a separate value (`xargs -n 1`), per wrapper; other options take none
+# (`xargs -0 grep ...`: grep is the command); long options take one unless they have `=`
+_NET_WRAP_VAL = {"sudo": "ugpChDrtURT", "doas": "uC", "env": "uCS", "xargs": "aEdILnPs", "parallel": "jaSIdEnNP",
+                 "timeout": "sk", "nice": "n", "ionice": "cnpPu", "stdbuf": "ioe", "flock": "wE", "watch": "n",
+                 "strace": "eopsuEabIPX", "time": "fo", "exec": "a", "sshpass": "pfdP"}
+_NET_REDIR = re.compile(r"\d*(?:[<>]{1,2}|&>>?)&?(\S*)")
+_NET_KW = {"then", "do", "else", "elif", "if", "while", "until", "builtin"}
+_NET_SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "su"}  # also: a heredoc to su runs commands
+_NET_EXEC = {"system", "popen", "run", "call", "check_call", "check_output", "getoutput", "getstatusoutput",
+             "spawn", "exec", "execsync", "create_subprocess_shell", "create_subprocess_exec"}
+_NET_NUM = re.compile(r"\d+(\.\d+)?[smhd]?")
+_ASSIGN = re.compile(r"[A-Za-z_]\w*=")
+_NET_HEREDOC = re.compile(r"(?<!<)<<(-?)\s*(['\"]?)([A-Za-z_][\w.-]*)\2")
+_NET_LINE_SPLIT = re.compile(r"[\s;&|`()<>\"']+")
+
+
+def _data_bodies(cmd: str) -> list:
+    """(start, end, quoted) of the heredoc bodies that go to something other than a shell: their
+    lines are data (python3 - <<EOF, cat > notes.md <<EOF), not commands."""
+    out, pos = [], 0
+    for h in _NET_HEREDOC.finditer(cmd):
+        if h.start() < pos:
+            continue  # `<<` inside an earlier body (a shift in Python code)
+        if cmd.count("'", cmd.rfind("\n", 0, h.start()) + 1, h.start()) % 2:
+            continue  # inside single quotes on its line (python3 -c 'print(1 << n)')
+        nl = cmd.find("\n", h.end())
+        if nl < 0:
+            break
+        start = max(nl, pos)  # from the newline that opens the body
+        end_pat = re.compile(r"^" + ("\t*" if h.group(1) else "") + re.escape(h.group(3)) + r"[ \t]*$", re.M)
+        e = end_pat.search(cmd, start)
+        end = e.start() if e else len(cmd)
+        line = cmd[cmd.rfind("\n", 0, h.start()) + 1:nl]
+        if not any(t.rsplit("/", 1)[-1] in _NET_SHELLS for t in _NET_LINE_SPLIT.split(line)):
+            out.append((start, end, bool(h.group(2))))
+        pos = e.end() if e else len(cmd)
+    return out
+
+
+def net_command(cmd: str) -> str | None:
+    """The network command a Bash command line runs (the matched text), or None."""
+    m = NET_PAT.search(cmd)
+    if m:
+        return m.group(0)
+    bodies = _data_bodies(cmd) if "<<" in cmd else []
+    starts = [b[0] for b in bodies]
+    at_cmd, wrapped, opt_val, exec_arg, redir, pos_left = True, False, False, False, False, 0
+    shell_seen, wrap, last_tok = False, "", None
+    for m in _NET_LEX.finditer(cmd):
+        s = m.group("sep")
+        if s:
+            prev = cmd[m.start() - 1] if m.start() else "\n"
+            adjacent = last_tok is not None and last_tok.end() == m.start()
+            i = bisect.bisect_right(starts, m.start()) - 1
+            body = bodies[i] if i >= 0 and m.start() < bodies[i][1] else None
+            if s == "(":
+                w = re.search(r"\w+$", last_tok.group("tok")[-40:]) if adjacent else None
+                exec_arg = bool(w) and w.group(0).lower() in _NET_EXEC
+                at_cmd = exec_arg or (prev == "$" if body else not adjacent or prev in "$<>=")
+                if body and body[2] and not exec_arg:
+                    at_cmd = False  # no $( ) expansion in a quoted heredoc
+            elif s == "!" and not ((prev.isspace() or prev in ";&|`(") and cmd[m.end():m.end() + 1].isspace()):
+                continue  # `Done!`, `!=`: not a separator
+            elif body:
+                at_cmd, exec_arg = s == "`" and not body[2], False  # data lines; `cmd` runs unless quoted
+            elif m.group("shc"):
+                at_cmd, exec_arg = shell_seen, False  # bash -o pipefail -c "...", not grep -c "..."
+            else:
+                at_cmd, exec_arg = True, False
+            wrapped, opt_val, redir, pos_left, shell_seen, wrap, last_tok = False, False, False, 0, False, "", None
+            continue
+        t = m.group("tok")
+        if t == "\\":
+            continue  # line continuation
+        c = _NET_CMD.fullmatch(t)
+        if at_cmd and c and (not c.group("q") or exec_arg or wrapped):
+            a = _NET_ARG.match(cmd, m.end())
+            if a:
+                return cmd[m.start():a.end()]
+        w = t.rsplit("/", 1)[-1].lower()
+        shell_seen = shell_seen or w in _NET_SHELLS
+        last_tok, exec_arg = m, False
+        if t.lower() in ("-exec", "-execdir", "-ok", "-okdir"):  # find ... -exec CMD
+            at_cmd, wrapped, opt_val, pos_left = True, False, False, 0
+            continue
+        if not at_cmd:
+            continue
+        r = _NET_REDIR.fullmatch(t)
+        if r:  # `2>/dev/null nc ...`: a redirection before the command, its target maybe the next token
+            redir = not r.group(1)
+            continue
+        if redir:
+            redir = False
+            continue
+        if w in _NET_WRAP:
+            wrapped, opt_val, pos_left, wrap = True, False, _NET_WRAP_POS.get(w, 0), w
+        elif w in _NET_KW or _ASSIGN.match(t):
+            pass
+        elif wrapped and t.startswith("-"):
+            opt_val = ("=" not in t and len(t) > 2 and t[1] == "-"
+                       or len(t) >= 2 and t[1] != "-" and t[-1] in _NET_WRAP_VAL.get(wrap, ""))
+        elif wrapped and (opt_val or _NET_NUM.fullmatch(t)):
+            opt_val = False
+        elif wrapped and pos_left > 0:
+            pos_left -= 1
+        else:
+            at_cmd = False
+    return None
+
+
 # R4 F6 (2026-12-07): a script in a Claude sandbox could call the API directly with the OAuth
 # token and use server-side tools (web search / fetch) to reach the public benchmark. Signs of
 # that in any tool input, including file contents written, void the arm (or the learned output).
@@ -533,7 +667,7 @@ def scan_transcript(path) -> dict:
                 if c.get("name") in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
                     inp = {k: inp.get(k) for k in ("file_path", "notebook_path") if k in inp}
                 s = json.dumps(inp)
-                if c.get("name") == "Bash" and NET_PAT.search(str(inp.get("command", ""))):
+                if c.get("name") == "Bash" and net_command(str(inp.get("command", ""))):
                     flags["network"].append(s[:300])
                 m = forbidden_in_paths(s)
                 if m:
