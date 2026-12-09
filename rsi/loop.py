@@ -475,7 +475,8 @@ def evaluate_arm(r: int, arm: str, duel: bool, start: dict) -> dict:
         if "learning" in touched and "learning" not in ev:
             ev["learning"] = eval_learning(wt, ad, r, arm, start)
             jdump(ad / "eval_partial.json", ev)
-        rec["decision"] = ", ".join(f"{k}:{'keep' if v.get('keep') else 'revert'}" for k, v in ev.items()
+        rec["decision"] = ", ".join(f"{k}:{('gate' if v.get('gate') else 'keep') if v.get('keep') else 'revert'}"
+                                    for k, v in ev.items()
                                     if k in touched or v.get("keep")) \
             or ("improver-only" if rec["improver_changed"] else "no object change")
     rec["eval"] = ev
@@ -736,6 +737,8 @@ def eval_learning(wt: Path, ad: Path, r: int, arm: str, start: dict) -> dict:
     if not start["inc_learning"].get("config"):
         return {"keep": False, "gain": 0.0, "refused": start["inc_learning"].get("pending", "no learning incumbent")}
     bud = jload(RUN / "budget.json", {})
+    if bud.get("learning_gate_only"):  # HANDOFF decision 49 (from round 15): no DeepSeek
+        return learning_gate(wt, ad, start)
     spend = batch.study_spend_estimate() or 0.0  # token estimate over all logs, not the lagging balance
     cap = bud.get("learning_loop_stop_at_study_spend", 0)
     if spend >= cap:
@@ -776,6 +779,56 @@ def eval_learning(wt: Path, ad: Path, r: int, arm: str, start: dict) -> dict:
     k = le.keep(call)
     res.update(stage_ab=call, keep=k, gain=round(call["delta_solved"] / max(1, call["pairs"]), 4) if k else 0.0)
     return res
+
+
+def learning_gate(wt: Path, ad: Path, start: dict) -> dict:
+    """HANDOFF decision 49 (from round 15; budget.json "learning_gate_only"): no DeepSeek.
+    The paired learning evaluation (84 fresh episodes) no longer fits the budget, and stage 3
+    needs a non-empty learning procedure for G2/G3 (the seed learns nothing). learning/learn
+    runs on the incumbent pruner's min materials and on the raw human proofs of the same
+    tasks; it passes when neither run is void, both SKILL.md are non-empty and neither has a
+    human-proof line (leak check), and the two skills differ (a procedure that ignores its
+    materials would make G2 and G3 identical: R8 delta 5). A pass merges learning/ with gain
+    0 ("gate": True): the learning procedure stage 3 will use, not a measured improvement (no
+    curve point, not a keep for the stall rule). solver/ changes need solver episodes and are
+    refused. Only a void run or a non-empty skill is cached (a transient failure, e.g. the
+    Claude quota, is retried by a later round: R8 delta 4)."""
+    if le.tree_hash(wt / "solver") != le.tree_hash(STATE / "solver"):
+        return {"keep": False, "gain": 0.0,
+                "refused": "solver/ changes need solver episodes (DeepSeek): closed from round 15 (HANDOFF decision 49)"}
+    if not (wt / "learning/learn").exists():
+        return {"keep": False, "gain": 0.0, "refused": "no learning/learn"}
+    mind, rawd = build_min_materials(start["inc_superopt"])
+    res = {"keep": False, "gain": 0.0, "gate": False, "runs": {}}
+    skills = {}
+    for kind, mat in (("min", mind), ("raw", rawd)):
+        lh = le.tree_hash(wt / "learning", mat)
+        learned, infof = RUN / "learned" / f"{kind}_{lh}", RUN / "learned" / f"{kind}_{lh}.json"
+        if infof.exists():
+            info = {**jload(infof), "cached": True}
+        else:
+            shutil.rmtree(learned, ignore_errors=True)
+            info = le.run_learn(wt / "learning", mat, learned, ad / f"learn_scratch_{kind}")
+        skill = (sbx.read_regular(learned / "SKILL.md") or "").strip() if learned.exists() else ""
+        if not info.get("cached") and (info.get("void") or skill):
+            jdump(infof, info)
+        skills[kind] = skill
+        leaks = materials.leak_check(learned) if learned.exists() else []  # R4 F11
+        res["runs"][kind] = {"dir": str(learned), "hash": lh, "void": info.get("void"), "skill_chars": len(skill),
+                             "leak": leaks[:5], "cached": bool(info.get("cached"))}
+        why = (f"learning run void on {kind} materials: {info['void']}" if info.get("void") else
+               f"empty SKILL.md on {kind} materials" if not skill else
+               f"leak in the skill learned from {kind} materials: {leaks[:3]}" if leaks else None)
+        if why:
+            return {**res, "refused": why}
+    if skills["min"] == skills["raw"]:
+        return {**res, "refused": "the skills learned from min and raw materials are identical"}
+    inc_cfg = Path(start["inc_learning"]["config"])
+    try:
+        cfg = le.config_dir(le.compose(wt, Path(res["runs"]["min"]["dir"]), ad / "composed", pipeline_from=inc_cfg))
+    except OSError as e:  # e.g. PermissionError on a file the state may not hold: refuse, do not crash the round
+        return {**res, "refused": f"compose failed: {type(e).__name__}: {str(e)[:300]}"}
+    return {**res, "keep": True, "gate": True, "config": str(cfg), "learning_hash": le.tree_hash(wt / "learning")}
 
 
 # ---------------------------------------------------------------- merge
@@ -826,7 +879,9 @@ def merge(r: int, rec: dict, objs: list[str]) -> list[str]:
         ev = rec.get("eval") or {}
         if "learning" in objs:
             jdump(RUN / "learning_incumbent.json", {"config": ev["learning"]["config"], "round": r, "arm": rec["arm"],
-                                                    "eval": ev["learning"].get("stage_ab")})
+                                                    "eval": ev["learning"].get("stage_ab"),
+                                                    "gate": bool(ev["learning"].get("gate")),
+                                                    "learning_hash": ev["learning"].get("learning_hash")})
         if "verifier" in objs:
             # R6 fix check L-4: the visible summary has no absolute score since R6-3; the score
             # comes from the private full summary, shown (CONTEXT.md, records) at 2 significant digits
@@ -981,7 +1036,8 @@ def one_round() -> None:
               "incumbent_verifier_score": incumbent_verifier().get("score"),
               "incumbent_learning": {k: (incumbent_learning().get("eval") or {}).get(k)
                                      for k in ("cand_solved", "pairs", "median_token_ratio_both")}
-                                    | {"config": incumbent_learning().get("config")},
+                                    | {"config": incumbent_learning().get("config"),
+                                       "gate": bool(incumbent_learning().get("gate"))},
               "kernel_hash": __import__("kernel.episode", fromlist=["kernel_hash"]).kernel_hash(),
               "judge_hash": se.judge_hash(), "code": start.get("code"), "code_now": dict(PROC_CODE),
               "code_on_disk_sha": files_sha(code_fingerprint()),
@@ -1013,6 +1069,72 @@ def learn_calls_since(t0: float) -> list[dict]:
         if e.get("kind") == "learn" and e.get("t", "") >= stamp:
             out.append(e)
     return out
+
+
+def round_class(rec: dict, neutral: set) -> str:
+    """HANDOFF decision 49: "kept" (a superopt, verifier or learning change kept by its
+    evaluation; a learning gate pass is not a keep), "neutral" (listed in the rule's
+    neutral_rounds -- framework false positives, each backed by a framework_changes.jsonl
+    entry -- or every arm void only because the meta session failed: infrastructure), else
+    "not_kept" (reverts, improver-only, no change, voids caused by the meta-agent)."""
+    if rec.get("round") in neutral:
+        return "neutral"
+    arms = rec.get("arms") or []
+    for a in arms:
+        for k, v in (a.get("eval") or {}).items():
+            if k in ("superopt", "verifier", "learning") and k in (a.get("touched") or []) \
+                    and isinstance(v, dict) and v.get("keep") and not v.get("gate"):
+                return "kept"
+    if arms and all(str(a.get("decision", "")).startswith("void") and a.get("problems")
+                    and all(str(p).startswith("meta session failed") for p in a["problems"]) for a in arms):
+        return "neutral"
+    return "not_kept"
+
+
+def stall_check() -> str | None:
+    """HANDOFF decision 49: the end of stage 2, from RUN/stall_rule.json (absent: off).
+    From `start_round` on, the rule fires after `n` not-kept rounds in a row (neutral rounds
+    are skipped, a kept round resets the count); one round more when the n-th of them had a
+    promising candidate (only pruner evaluations set it); while a duel runs or is about to
+    start (loop_state challenger), up to `duel_extension_max` rounds more; while no learning
+    procedure has passed the gate (learning_incumbent.json "gate"), up to
+    `learning_rounds_if_no_gate` rounds more (stage 3 needs one; R8 delta 6). Writes
+    RUN/stall_state.json; returns the reason, or None."""
+    rule = jload(RUN / "stall_rule.json")
+    if not rule:
+        return None
+    n, r0 = int(rule["n"]), int(rule["start_round"])
+    neutral = {int(x) for x in rule.get("neutral_rounds", [])}
+    rows, run = [], []
+    r = r0
+    while (ROUNDS / f"r{r:03d}" / "record.json").exists():
+        rec = jload(ROUNDS / f"r{r:03d}" / "record.json")
+        c = round_class(rec, neutral)
+        prom = any(isinstance(v, dict) and v.get("promising") for a in rec.get("arms") or []
+                   for v in (a.get("eval") or {}).values())
+        rows.append({"round": r, "class": c, "promising": prom})
+        if c == "kept":
+            run = []
+        elif c == "not_kept":
+            run.append(rows[-1])
+        r += 1
+    t = len(run)
+    limit = n + (1 if t >= n and run[n - 1]["promising"] else 0)
+    s = ls()
+    duel = bool(s.get("challenger"))
+    fired = t >= limit and not (duel and t < limit + int(rule.get("duel_extension_max", 2)))
+    gated = bool(jload(RUN / "learning_incumbent.json", {}).get("gate"))
+    extra = int(rule.get("learning_rounds_if_no_gate", 0))
+    if fired and not gated and t < limit + extra:
+        fired = False
+    why = (f"stall rule (HANDOFF decision 49): {t} counted rounds in a row without a kept object "
+           f"(rounds {[x['round'] for x in run]}; limit {limit}{', duel extension used' if duel else ''}"
+           f"{'' if gated else f', learning extension used, NO GATED LEARNING PROCEDURE: fallback (decision 49)'})"
+           ) if fired else None
+    jdump(RUN / "stall_state.json", {"rule": rule, "rows": rows, "not_kept_run": [x["round"] for x in run],
+                                     "limit": limit, "duel_running": duel, "learning_gated": gated,
+                                     "fired": fired, "why": why})
+    return why
 
 
 def resume_finished_round() -> None:
@@ -1078,6 +1200,11 @@ def main() -> None:
                 if files_sha(code_fingerprint()) != files_sha(PROC_CODE):
                     sys.exit("code on disk changed since this loop process started: restart it (and record the change)")
                 one_round()
+                why = stall_check()  # HANDOFF decision 49
+                if why:
+                    (RUN / "STOP").write_text(why + "\n")
+                    print(why)
+                    break
 
 
 if __name__ == "__main__":

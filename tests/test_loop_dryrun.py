@@ -109,14 +109,34 @@ loop.se.evaluate_paired = fake_paired_L
 loop.eval_verifier = lambda wt, ad: {"keep": True, "score": 0.5, "gain": 0.1}
 loop.se.pruner_key = lambda p, v: ("better" if (p / "better.txt").exists() else "base") + "_" + str(len(list(p.rglob("*"))))
 loop.subprocess = subprocess
+if os.environ.get("GATE"):  # HANDOFF decision 49: the learning gate (no DeepSeek, no sandbox here)
+    MAT = Path(os.environ["GATE"])
+    def fake_bmm(sup):
+        for k in ("min", "raw"):
+            (MAT / k / "t1").mkdir(parents=True, exist_ok=True)
+            (MAT / k / "t1" / "proof.rs").write_text(f"{k} proof")
+        return MAT / "min", MAT / "raw"
+    loop.build_min_materials = fake_bmm
+    def fake_learn(learning, mat, out, scratch, timeout_s=7200):
+        out.mkdir(parents=True, exist_ok=True)
+        r = subprocess.run(["bash", str(learning / "learn"), str(mat), str(out)], capture_output=True, text=True)
+        return {"rc": r.returncode, **({"void": "network command in transcript"}
+                                       if "VOID" in (learning / "learn").read_text() else {})}
+    loop.le.run_learn = fake_learn
+    materials.leak_check = lambda d, allow_l=True: (
+        ["leaked line"] if (d / "SKILL.md").exists() and "LEAK" in (d / "SKILL.md").read_text() else [])
+    loop.le.compose = lambda wt, ld, out, pipeline_from=None: (out.mkdir(parents=True, exist_ok=True), out)[1]
+    loop.le.config_dir = lambda d: d
 sys.argv = ["loop.py"] + sys.argv[1:]
 loop.main()
 '''
 
 
-def run(tmp: Path, scen: dict, *args) -> subprocess.CompletedProcess:
+def run(tmp: Path, scen: dict, *args, gate: bool = False) -> subprocess.CompletedProcess:
     env = dict(os.environ, VSL_RUN=str(tmp / "run"), ROOT=str(ROOT), PWN=str(tmp / "pwned"),
                SCEN=json.dumps(scen), CRASH=str(tmp / "crash"))
+    if gate:
+        env["GATE"] = str(tmp / "materials")
     return subprocess.run([sys.executable, "-c", DRIVER, *args], env=env, capture_output=True, text=True)
 
 
@@ -210,6 +230,189 @@ def main() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _run_dir(tmp: Path) -> Path:
+    rd = tmp / "run"
+    rd.mkdir()
+    (rd / "digest").mkdir()
+    (rd / "digest/README.md").write_text("x")
+    (rd / "configs/cfg_seed").mkdir(parents=True)
+    (rd / "baseline.json").write_text(json.dumps({"dir": "episodes/base", "config": "configs/cfg_seed"}))
+    (rd / "superopt_keep_rule.json").write_text(json.dumps({"sd_log_cost": 0.05, "sd_log_wall": 0.2, "k": 2}))
+    return rd
+
+
+def test_learning_gate():
+    """HANDOFF decision 49: with budget.json learning_gate_only, a learning/ change runs
+    learning/learn on min and raw materials (no episodes); a pass merges learning/ as
+    "learning:gate" with gain 0; empty, void or leaking skills and solver/ changes are refused."""
+    tmp = Path(tempfile.mkdtemp(prefix="learngate_"))
+    try:
+        rd = _run_dir(tmp)
+        (rd / "budget.json").write_text(json.dumps({"learning_loop_stop_at_study_spend": 0.0,
+                                                    "learning_gate_only": True}))
+        good = '#!/usr/bin/env bash\nmkdir -p "$2"; echo "skill from $(cat "$1"/t1/proof.rs)" > "$2/SKILL.md"\n'
+        scen = {
+            "1": {"write": {"learning/learn": good}},
+            "2": {"write": {"learning/learn": '#!/usr/bin/env bash\nmkdir -p "$2"; : > "$2/SKILL.md"\n'}},
+            "3": {"write": {"learning/learn": good + "# v3\n", "solver/AGENTS.md": "new solver text"}},
+            "4": {"write": {"learning/learn": '#!/usr/bin/env bash\nmkdir -p "$2"\n'
+                            'if grep -q raw "$1"/t1/proof.rs; then echo LEAK > "$2/SKILL.md"; else echo ok > "$2/SKILL.md"; fi\n'}},
+            "5": {"write": {"learning/learn": good + "# VOID\n"}},
+            "6": {"write": {"learning/learn": '#!/usr/bin/env bash\nmkdir -p "$2"; echo "fixed text" > "$2/SKILL.md"\n'}},
+        }
+        r = run(tmp, scen, "init", gate=True)
+        assert r.returncode == 0, r.stderr
+        r = run(tmp, scen, "run", "--rounds", "6", gate=True)
+        assert r.returncode == 0, r.stderr[-2000:]
+        recs = {n: json.loads((rd / f"rounds/r{n:03d}/record.json").read_text())["arms"][0] for n in range(1, 7)}
+        a1 = recs[1]
+        assert a1["decision"] == "learning:gate" and a1["gain"] == 0, (a1["decision"], a1.get("gain"))
+        ev1 = a1["eval"]["learning"]
+        assert ev1["gate"] and ev1["runs"]["min"]["skill_chars"] > 0 and ev1["runs"]["raw"]["skill_chars"] > 0, ev1
+        assert (rd / "state/learning/learn").read_text() == good, "gated learning/ not merged"
+        li = json.loads((rd / "learning_incumbent.json").read_text())
+        assert li["gate"] is True and li["round"] == 1 and li["learning_hash"] == ev1["learning_hash"], li
+        assert not list((rd / "episodes").glob("_paired/*")) if (rd / "episodes").exists() else True
+        assert recs[2]["decision"] == "learning:revert" and "empty SKILL.md on min" in recs[2]["eval"]["learning"]["refused"], recs[2]
+        assert "solver/ changes" in recs[3]["eval"]["learning"]["refused"], recs[3]["eval"]
+        assert "leak in the skill learned from raw" in recs[4]["eval"]["learning"]["refused"], recs[4]["eval"]
+        assert "void on min" in recs[5]["eval"]["learning"]["refused"], recs[5]["eval"]
+        assert "identical" in recs[6]["eval"]["learning"]["refused"], recs[6]["eval"]
+        h2, h5 = recs[2]["eval"]["learning"]["runs"]["min"]["hash"], recs[5]["eval"]["learning"]["runs"]["min"]["hash"]
+        assert not (rd / f"learned/min_{h2}.json").exists(), "a failed (empty) learning run was cached"
+        assert (rd / f"learned/min_{h5}.json").exists(), "a void learning run was not cached"
+        rec1 = json.loads((rd / "rounds/r002/record.json").read_text())
+        assert rec1["incumbent_learning"]["gate"] is True, rec1["incumbent_learning"]
+        assert (rd / "state/learning/learn").read_text() == good, "a refused learning/ change was merged"
+        sa = rd / "state/solver/AGENTS.md"
+        assert not sa.exists() or sa.read_text() != "new solver text", "a refused solver/ change was merged"
+        print("ok   test_learning_gate")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_stall_rule():
+    """HANDOFF decision 49: rounds counted from start_round; n not-kept in a row stop stage 2;
+    neutral rounds skipped; a keep resets; a promising n-th round gives one more; a running
+    duel up to duel_extension_max more; a learning gate pass is not a keep."""
+    tmp = Path(tempfile.mkdtemp(prefix="stall_"))
+    try:
+        env = dict(os.environ, VSL_RUN=str(tmp), ROOT=str(ROOT))
+        code = r'''
+import json, os, sys, shutil
+from pathlib import Path
+sys.path.insert(0, os.environ["ROOT"] + "/rsi")
+import loop
+RUN = Path(os.environ["VSL_RUN"])
+def arm(decision, touched=(), problems=(), **ev):
+    return {"arm": "champion", "decision": decision, "touched": list(touched), "problems": list(problems),
+            "eval": ev}
+NK = [arm("superopt:revert", ["superopt"], superopt={"keep": False})]
+K = [arm("superopt:keep", ["superopt"], superopt={"keep": True, "gain": 0.02})]
+PROM = [arm("superopt:revert", ["superopt"], superopt={"keep": False, "promising": True})]
+GATE = [arm("learning:gate", ["learning"], learning={"keep": True, "gate": True, "gain": 0.0})]
+INFRA = [arm("void: meta session failed: rate limit", problems=["meta session failed: rate limit"])]
+AGENT_VOID = [arm("void: network command in transcript", problems=["network command in transcript"])]
+IMP = [arm("improver-only")]
+def case(rounds, challenger=None, **rule):
+    shutil.rmtree(RUN / "rounds", ignore_errors=True)
+    for i, arms in enumerate(rounds):
+        d = RUN / "rounds" / f"r{15 + i:03d}"
+        d.mkdir(parents=True)
+        (d / "record.json").write_text(json.dumps({"round": 15 + i, "arms": arms}))
+    (RUN / "loop_state.json").write_text(json.dumps({"round": 14 + len(rounds), "champion": "v0",
+                                                     "challenger": challenger, "duel_left": 2 if challenger else 0,
+                                                     "improver_scores": {"v0": []}, "next_version": 3}))
+    (RUN / "stall_rule.json").write_text(json.dumps({"start_round": 15, "n": 3, "duel_extension_max": 2, **rule}))
+    return bool(loop.stall_check())
+out = {}
+(RUN / "loop_state.json").write_text(json.dumps({"round": 14, "champion": "v0", "challenger": None}))
+out["no_rule"] = loop.stall_check() is None
+out["three_nk"] = case([NK, IMP, NK])
+out["two_nk"] = case([NK, NK])
+out["keep_resets"] = case([NK, NK, K, NK, NK])
+out["keep_resets_then_three"] = case([NK, NK, K, NK, NK, NK])
+out["infra_neutral"] = case([NK, INFRA, NK])
+out["infra_neutral_then"] = case([NK, INFRA, NK, NK])
+out["agent_void_counts"] = case([NK, AGENT_VOID, NK])
+out["listed_neutral"] = case([NK, AGENT_VOID, NK], neutral_rounds=[16])
+out["gate_not_keep"] = case([NK, GATE, NK])
+out["promising_third"] = case([NK, NK, PROM])
+out["promising_third_then"] = case([NK, NK, PROM, NK])
+out["promising_first"] = case([PROM, NK, NK])
+out["duel_running_3"] = case([NK, NK, IMP], challenger="v3")
+out["duel_running_4"] = case([NK, NK, IMP, NK], challenger="v3")
+out["duel_running_5"] = case([NK, NK, IMP, NK, NK], challenger="v3")
+out["nogate_ext_3"] = case([NK, NK, NK], learning_rounds_if_no_gate=3)
+out["nogate_ext_5"] = case([NK, NK, NK, NK, NK], learning_rounds_if_no_gate=3)
+out["nogate_ext_6"] = case([NK, NK, NK, NK, NK, NK], learning_rounds_if_no_gate=3)
+(RUN / "learning_incumbent.json").write_text(json.dumps({"config": "x", "gate": True}))
+out["gated_no_ext"] = case([NK, NK, NK], learning_rounds_if_no_gate=3)
+out["gate_round_ends"] = case([NK, NK, NK, GATE], learning_rounds_if_no_gate=3)
+(RUN / "learning_incumbent.json").unlink()
+st = json.loads((RUN / "stall_state.json").read_text())
+out["state_written"] = st["fired"] and st["not_kept_run"] == [15, 16, 17, 18] and st["learning_gated"]
+print(json.dumps(out))
+'''
+        r = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr[-2000:]
+        o = json.loads(r.stdout.strip().splitlines()[-1])
+        want = {"no_rule": True, "three_nk": True, "two_nk": False, "keep_resets": False,
+                "keep_resets_then_three": True, "infra_neutral": False, "infra_neutral_then": True,
+                "agent_void_counts": True, "listed_neutral": False, "gate_not_keep": True,
+                "promising_third": False, "promising_third_then": True, "promising_first": True,
+                "duel_running_3": False, "duel_running_4": False, "duel_running_5": True, "state_written": True,
+                "nogate_ext_3": False, "nogate_ext_5": False, "nogate_ext_6": True, "gated_no_ext": True,
+                "gate_round_ends": True}
+        bad = {k: (o.get(k), v) for k, v in want.items() if o.get(k) != v}
+        assert not bad, bad
+        print("ok   test_stall_rule")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_fallback_learn():
+    """HANDOFF decision 49: the outer engineer's fallback learning procedure reads only input.rs
+    and proof.rs (never meta.json), sends anonymized diffs on stdin to one `claude -p` without
+    tools, and drops every skill line copied from a proof."""
+    tmp = Path(tempfile.mkdtemp(prefix="fallback_"))
+    try:
+        mat, out, bindir = tmp / "mat", tmp / "out", tmp / "bin"
+        copied = "    assert(forall|i: int| 0 <= i < s.len() ==> s[i] > 0);"
+        for name, body in (("NR__proj__fn_alpha", copied), ("OS__proj__fn_beta", "    lemma_beta_helper(x);")):
+            d = mat / name
+            d.mkdir(parents=True)
+            (d / "input.rs").write_text("fn f() {\n}\n")
+            (d / "proof.rs").write_text("fn f() {\n" + body + "\n}\n")
+            (d / "meta.json").write_text("{}")
+            os.chmod(d / "meta.json", 0)
+        bindir.mkdir()
+        (bindir / "claude").write_text("#!/usr/bin/env bash\n"
+                                       f"cat > {tmp}/stdin.txt\n"
+                                       f'printf "%s\\n" "$@" > {tmp}/args.txt\n'
+                                       "echo '# Skill'\n"
+                                       f"echo '{copied}'\n"
+                                       "echo 'Use a helper lemma when the quantifier needs a witness.'\n")
+        os.chmod(bindir / "claude", 0o755)
+        env = dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}")
+        r = subprocess.run([sys.executable, str(ROOT / "rsi/fallback/learning/learn"), str(mat), str(out)],
+                           env=env, capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr[-1500:]
+        skill = (out / "SKILL.md").read_text()
+        assert "helper lemma" in skill and "# Skill" in skill and "forall|i" not in skill, skill
+        stdin = (tmp / "stdin.txt").read_text()
+        assert "### Task 1" in stdin and "### Task 2" in stdin and "+    lemma_beta_helper(x);" in stdin, stdin
+        assert "fn_alpha" not in stdin and "NR__" not in stdin, "task names leaked into the prompt"
+        args = (tmp / "args.txt").read_text().splitlines()
+        assert args[0] == "-p" and "--tools" in args and args[args.index("--tools") + 1] == "", args
+        assert "--no-session-persistence" not in args, "the kernel must be able to scan the nested transcript"
+        print("ok   test_fallback_learn")
+    finally:
+        for p in tmp.rglob("meta.json"):
+            os.chmod(p, 0o644)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_merge_plan_pipeline_per_arm():
     """R6-2: superopt and verifier merge from one arm only, the one with the larger summed gain."""
     tmp = Path(tempfile.mkdtemp(prefix="mergeplan_"))
@@ -240,3 +443,6 @@ print(json.dumps([p1, p2, p3]))
 if __name__ == "__main__":
     main()
     test_merge_plan_pipeline_per_arm()
+    test_learning_gate()
+    test_stall_rule()
+    test_fallback_learn()

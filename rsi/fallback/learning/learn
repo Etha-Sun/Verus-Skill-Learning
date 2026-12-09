@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Fallback learning procedure (outer engineer, HANDOFF decision 49).
+
+Committed before round 15 and before any stage-3 data exists. It is used only if, when
+stage 2 ends, no learning procedure written by the meta-agent has passed the learning
+gate. In that case it is copied to the frozen state's learning/ after a subagent has
+checked it for symmetry (decision 13). It is recorded as written by the outer engineer
+and is not on the curve.
+
+Contract (kernel/learning_eval.py): learn MAT_DIR OUT_DIR -> OUT_DIR/SKILL.md.
+Raw and minimized materials are treated identically:
+  - only input.rs and proof.rs of each task are read, never meta.json or target.rs;
+  - tasks are taken in sorted order and numbered, and the task names are not shown;
+  - each proof is shown as a unified diff of input.rs -> proof.rs: what the proof adds
+    or changes, including any helper lemmas;
+  - one `claude -p` call with a fixed, neutral instruction (no built-in tools; the
+    session transcript is kept, because the kernel scans it);
+  - every SKILL.md line that occurs verbatim (ignoring whitespace, >= 25 characters) in
+    any proof.rs line is dropped, so that no proof line is copied.
+"""
+import difflib
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+MODEL, EFFORT, TIMEOUT_S = "claude-opus-5-5", "high", 3000
+INSTRUCTION = (
+    "The input on stdin contains verified Verus proofs, one per task. Each is shown as a unified diff from "
+    "the task file without the proof (input.rs) to the verified file (proof.rs). Write SKILL.md: guidance "
+    "for an AI agent that must write Verus proofs for other functions of the same projects. Describe the "
+    "reusable proof techniques these proofs use: how assertions, lemma calls, invariants, quantifier "
+    "triggers, broadcast use, reveal and case splits are used, and when each is needed. Use prose and short "
+    "schematic snippets with placeholder names. Do not copy any line of the proofs verbatim. At most 1500 "
+    "words. Answer directly with the Markdown content of SKILL.md only; do not use tools."
+)
+
+
+def ws(s: str) -> str:
+    return re.sub(r"\s+", "", s)
+
+
+def main() -> int:
+    mat, out = Path(sys.argv[1]), Path(sys.argv[2])
+    out.mkdir(parents=True, exist_ok=True)
+    tasks = sorted(p for p in mat.iterdir() if p.is_dir() and (p / "proof.rs").is_file())
+    parts, proof_lines = [], set()
+    for i, t in enumerate(tasks, 1):
+        src = (t / "input.rs").read_text().splitlines(keepends=True) if (t / "input.rs").is_file() else []
+        prf = (t / "proof.rs").read_text().splitlines(keepends=True)
+        proof_lines |= {ws(l) for l in prf if len(ws(l)) >= 25}
+        diff = "".join(difflib.unified_diff(src, prf, "input.rs", "proof.rs", n=3))
+        parts.append(f"### Task {i}\n```diff\n{diff}```\n")
+    if not parts:
+        print("no materials", file=sys.stderr)
+        return 1
+    r = subprocess.run(["claude", "-p", INSTRUCTION, "--model", MODEL, "--effort", EFFORT, "--tools", "",
+                        "--output-format", "text"], input="\n".join(parts), capture_output=True, text=True,
+                       timeout=TIMEOUT_S)
+    if r.returncode != 0 or not r.stdout.strip():
+        print(f"claude rc {r.returncode}: {r.stderr[-2000:]}", file=sys.stderr)
+        return 1
+    kept, dropped = [], 0
+    for line in r.stdout.splitlines():
+        if len(ws(line)) >= 25 and ws(line) in proof_lines:
+            dropped += 1
+            continue
+        kept.append(line)
+    (out / "SKILL.md").write_text("\n".join(kept).strip() + "\n")
+    print(f"tasks {len(tasks)}, prompt {sum(map(len, parts))} chars, skill {len(kept)} lines, dropped {dropped}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

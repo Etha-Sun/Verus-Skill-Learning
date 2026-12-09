@@ -107,7 +107,11 @@ def learning_curve(base: dict, recs: list[dict]) -> tuple[list, list, list[str]]
     rows = [f"| 0 | {base_cfg} | {g0['solved']}/{g0['n']} of {g0['grid']} | {g0['fraction']} | no (stage-0 baseline) |"]
     cfg = base_cfg
     for r in recs:
-        cfg = Path((r.get("incumbent_learning") or {}).get("config") or cfg or "").name or None
+        il = r.get("incumbent_learning") or {}
+        if il.get("gate"):  # HANDOFF decision 49: a gated procedure has no episodes; the solver stays at G0
+            cfg = base_cfg
+        else:
+            cfg = Path(il.get("config") or cfg or "").name or None
         sel = cfg is not None and cfg != base_cfg
         g = solved_on_grid(RUN / "episodes" / cfg if cfg else None) if sel else g0
         (biased if sel else unsel).append((r["round"], g["fraction"]))
