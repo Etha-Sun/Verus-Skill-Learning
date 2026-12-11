@@ -567,6 +567,14 @@ def test_groups_bookkeeping():
     s = groups.summarize({"G2": two, "G3": other})
     check(s["_grid"]["keys_usable_in_all"] == 5 and s["_grid"]["incomplete"], f"summary grid {s['_grid']}")
     check(s["G2"]["episodes"] == s["G3"]["episodes"] == 5, "groups summarized on different keys")
+    # decision 50: learning samples, rep i takes sample i mod K
+    cf2 = {"G2": [Path("/c/G2s0"), Path("/c/G2s1")], "G4": Path("/c/G4")}
+    ou2 = {"G2": [Path("/o/G2s0"), Path("/o/G2s1")], "G4": Path("/o/G4")}
+    j2 = groups.interleave(cf2, ou2, ["A"], [100, 101, 102, 103])
+    got = sorted((j[0].name, j[1].name, j[3]) for j in j2 if j[0].name.startswith("G2"))
+    check(got == [("G2s0", "G2s0", 100), ("G2s0", "G2s0", 102), ("G2s1", "G2s1", 101), ("G2s1", "G2s1", 103)],
+          f"samples by rep: {got}")
+    check(all(j[0].name == "G4" for j in j2 if j[1].name == "G4"), "single config group")
     # post-hoc reads final_judged.rs and checks its sha
     d = TMP / "ph_eps"
     texts = {"A": "fn a() {}\n", "B": "fn b() {}\n"}
@@ -588,10 +596,68 @@ def test_groups_bookkeeping():
         seen.append((t, text)), {"input_rlimit": 10.0, "rlimit": 5.0, "accepted": True, "prune_wall_s": 1})[1]
     try:
         ph = groups.post_hoc(res, d, Path("/p"), Path("/v"), TMP / "ph_out")
+        ph2 = groups.post_hoc(res, {100: d}, Path("/p"), Path("/v"), TMP / "ph_out2")
     finally:
         groups.se.eval_task, groups.se.pruner_key = saved
-    check(seen == [("A", texts["A"])], f"post-hoc inputs {seen}")
+    check(seen == [("A", texts["A"])] * 2, f"post-hoc inputs {seen}")
     check(set(ph["skipped"]) == {"B__r100", "C__r100"} and ph["n"] == 1, f"post-hoc skipped {ph['skipped']}")
+    check(ph2["skipped"] == ph["skipped"] and ph2["n"] == 1, "post-hoc with per-rep episode dirs")
+
+
+def test_groups_learned_samples():
+    """decision 50: both kinds of a learning sample are learned together, never one cached alone."""
+    run = setup_run()
+    mats = {}
+    for kind in ("raw", "min"):
+        m = TMP / f"mat_{kind}"
+        (m / "T1").mkdir(parents=True, exist_ok=True)
+        (m / "T1/proof.rs").write_text(f"proof {kind}\n")
+        mats[kind] = m
+    state = TMP / "gstate"
+    (state / "learning").mkdir(parents=True, exist_ok=True)
+    (state / "learning/learn").write_text("#!/bin/sh\n")
+    calls, mode = [], {"void": None}
+
+    def fake_learn(learning, mat, out, scratch, timeout_s=7200):
+        kind = "raw" if mat == mats["raw"] else "min"
+        calls.append(kind)
+        out.mkdir(parents=True, exist_ok=True)
+        if mode["void"] == kind:
+            return {"void": ["network"], "has_skill": False}
+        (out / "SKILL.md").write_text(f"skill from {kind} #{len(calls)}\n")
+        return {"void": [], "has_skill": True}
+
+    saved = groups.le.run_learn
+    groups.le.run_learn = fake_learn
+    try:
+        mode["void"] = "min"
+        try:
+            groups.learned_for(state, mats, 0)
+            check(False, "a void min run was accepted")
+        except RuntimeError:
+            pass
+        root = run / "groups" / "learned"
+        check(not any(p.is_dir() and (p / "SKILL.md").exists() for p in root.glob("*_s0")),
+              "the raw skill of a failed sample stayed cached")
+        check(calls == ["min", "raw"] or calls == ["raw", "min"], f"both kinds run: {calls}")
+        mode["void"], calls[:] = None, []
+        r0 = groups.learned_for(state, mats, 0)
+        check(sorted(calls) == ["min", "raw"] and set(r0) == {"raw", "min"}, f"sample 0 {calls}")
+        first0 = calls[0]
+        calls[:] = []
+        r0b = groups.learned_for(state, mats, 0)
+        check(calls == [] and r0b["raw"][1]["hash"] == r0["raw"][1]["hash"], "cached sample relearned")
+        r1 = groups.learned_for(state, mats, 1)
+        check(calls[0] != first0, f"order does not alternate with the sample: {first0} then {calls}")
+        check(r1["min"][0] != r0["min"][0], "samples share a dir")
+        # one kind's cache lost: both relearned
+        import shutil as _sh
+        _sh.rmtree(r1["raw"][0])
+        calls[:] = []
+        groups.learned_for(state, mats, 1)
+        check(sorted(calls) == ["min", "raw"], f"a lost cache relearned only one kind: {calls}")
+    finally:
+        groups.le.run_learn = saved
 
 
 

@@ -24,6 +24,7 @@ import hashlib
 import json
 import math
 import os
+import secrets
 import shutil
 import statistics
 import subprocess
@@ -47,38 +48,57 @@ def tree_hash(*dirs: Path) -> str:
 
 
 def run_learn(learning: Path, mat: Path, out: Path, scratch: Path, timeout_s: int = 7200) -> dict:
-    """Run learning/learn in the meta sandbox (Claude access, no DeepSeek key)."""
+    """Run learning/learn in the meta sandbox (Claude access, no DeepSeek key).
+
+    HANDOFF decision 50 (symmetry audit F1, 2026-12-11): the procedure sees kind-neutral paths
+    only. The sandbox binds its dirs at their host paths, and the callers name them after the
+    material kind (materials/min_*, learned/raw_*, learn_scratch_min): a nested `claude -p` got
+    "Primary working directory: .../learn_scratch_min/tmp/..." in its system prompt. Now the
+    materials (a copy), the output dir and the scratch dir live in RUN/learn_runs/<random>/
+    (mat, out, scratch); afterwards the output moves to `out`, and `scratch` gets run_dir.txt
+    (where the run's log and nested transcripts are)."""
     if out.exists():
         shutil.rmtree(out)
-    out.mkdir(parents=True)
+    out.parent.mkdir(parents=True, exist_ok=True)
     scratch.mkdir(parents=True, exist_ok=True)
-    (scratch / "tmp").mkdir(exist_ok=True)
+    stage = paths.RUN / "learn_runs" / secrets.token_hex(8)
+    smat, sout, sscr = stage / "mat", stage / "out", stage / "scratch"
+    stage.mkdir(parents=True)
+    if sbx.irregular(mat):
+        raise PermissionError(f"non-regular files in the materials {mat}: {sbx.irregular(mat)[:5]}")
+    shutil.copytree(mat, smat, symlinks=True)
+    sout.mkdir()
+    (sscr / "tmp").mkdir(parents=True)
+    (scratch / "run_dir.txt").write_text(str(stage) + "\n")
     t0 = time.monotonic()
     # same sandbox as the meta-agent: allowlist network (Claude API only), kernel-made
     # ~/.claude, whitelisted env, one claude-capable process at a time
     nested: list = []
-    with (scratch / "learn.log").open("w") as lg:
-        rc, denied = meta.run_sandboxed([str(learning / "learn"), str(mat), str(out)], out, scratch,
-                                        [learning, mat], stdout=lg, stderr=subprocess.STDOUT, timeout_s=timeout_s,
+    with (sscr / "learn.log").open("w") as lg:
+        rc, denied = meta.run_sandboxed([str(learning / "learn"), str(smat), str(sout)], sout, sscr,
+                                        [learning, smat], stdout=lg, stderr=subprocess.STDOUT, timeout_s=timeout_s,
                                         nested=nested)
     # R4 F6: the learning procedure is scanned like a meta session; any sign of network use
     # outside the allowlist, forbidden paths, direct API / credential use voids its output
     flags = meta.scan_transcript(nested)
-    log_txt = sbx.read_regular(scratch / "learn.log", 50_000_000) or ""
+    log_txt = sbx.read_regular(sscr / "learn.log", 50_000_000) or ""
     x = meta.EXFIL_PAT.search(log_txt)
     if x:
         flags["exfil"].append({"match": x.group(0), "tool": "learn.log"})
     void = [k for k in ("network", "forbidden_paths", "exfil") if flags.get(k)] + (["denied"] if denied else [])
     with meta.CALL_LOG.open("a") as f:
         f.write(json.dumps({"t": time.strftime("%Y%m%dT%H%M%S"), "kind": "learn", "out": str(out), "rc": rc,
-                            "wall_s": round(time.monotonic() - t0, 1), "denied": len(denied)}) + "\n")
-    bad = sbx.irregular(out)
+                            "wall_s": round(time.monotonic() - t0, 1), "denied": len(denied),
+                            "run_dir": str(stage)}) + "\n")
+    bad = sbx.irregular(sout)
     if bad or void:  # links / FIFOs could point at hidden host files; a voided run leaves nothing
-        shutil.rmtree(out)
-        out.mkdir()
+        shutil.rmtree(sout)
+        sout.mkdir()
+    shutil.move(str(sout), str(out))
+    shutil.rmtree(smat, ignore_errors=True)  # a copy; the materials stay where they are
     return {"rc": rc, "wall_s": round(time.monotonic() - t0, 1), "has_skill": (out / "SKILL.md").exists(),
             "irregular_removed": bad[:10], "void": void, "flags": {k: v[:10] for k, v in flags.items()},
-            "denied": denied[:10], "nested_transcripts": nested}
+            "denied": denied[:10], "nested_transcripts": nested, "run_dir": str(stage)}
 
 
 def compose(state: Path, learned: Path | None, dest: Path, pipeline_from: Path | None = None) -> Path:
