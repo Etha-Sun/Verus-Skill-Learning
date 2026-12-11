@@ -885,6 +885,67 @@ def test_groups_pairing_rules():
     check((outs["G2"][0] / tasks.edir_name("A", 100) / "result.json").exists(), "a complete slot was reset")
 
 
+def test_groups_leak_relearn():
+    """HANDOFF decision 53: a learned pair with a verbatim human-proof line in either kind is
+    discarded whole (moved kernel-private, logged by hash) and relearned, at most 3 pairs; a
+    cached leaking pair is discarded too; 3 leaking pairs in a row stop the run."""
+    run = setup_run()
+    mats = {}
+    for kind in ("raw", "min"):
+        m = TMP / f"lmat_{kind}"
+        (m / "T1").mkdir(parents=True, exist_ok=True)
+        (m / "T1/proof.rs").write_text(f"proof {kind} (leak test)\n")  # own cache key
+        mats[kind] = m
+    state = TMP / "lstate"
+    (state / "learning").mkdir(parents=True, exist_ok=True)
+    (state / "learning/learn").write_text("#!/bin/sh\n")
+    calls, mode = [], {"leak_raw_calls": 1}
+
+    def fake_learn(learning, mat, out, scratch, timeout_s=7200):
+        kind = "raw" if mat == mats["raw"] else "min"
+        calls.append(kind)
+        out.mkdir(parents=True, exist_ok=True)
+        n_raw = calls.count("raw")
+        leak = kind == "raw" and n_raw <= mode["leak_raw_calls"]
+        (out / "SKILL.md").write_text(f"skill from {kind} #{len(calls)}{' LEAK' if leak else ''}\n")
+        return {"void": [], "has_skill": True, "rc": 0}
+
+    def fake_leak(d, allow_l=False):
+        return [f"SKILL.md: L-human line #x"] if "LEAK" in (d / "SKILL.md").read_text() else []
+
+    saved = (groups.le.run_learn, groups.materials.leak_check)
+    groups.le.run_learn, groups.materials.leak_check = fake_learn, fake_leak
+    try:
+        r = groups.learned_for(state, mats, 0)
+        root = run / "groups" / "learned"
+        check(len(calls) == 4 and sorted(calls) == ["min", "min", "raw", "raw"], f"one relearned pair: {calls}")
+        check("LEAK" not in (r["raw"][0] / "SKILL.md").read_text(), "leaking skill kept")
+        check(r["raw"][1]["pair_id"] == r["min"][1]["pair_id"] and r["raw"][1]["leaked_pairs_discarded"] == 1,
+              f"pair record {r['raw'][1]}")
+        log = [json.loads(l) for l in (root / "leaked_s0.jsonl").read_text().splitlines()]
+        check(len(log) == 1 and log[0]["kinds_leaking"] == ["raw"], f"leak log {log}")
+        moved = list((run / "kernel_private" / "groups_leaked").glob("s0_*/*"))
+        check(len([m for m in moved if m.is_dir()]) == 2, f"discarded pair not moved whole: {moved}")
+        # a cached leaking pair (e.g. from before decision 53) is discarded, not reused
+        (r["raw"][0] / "SKILL.md").write_text("cached LEAK\n")
+        calls[:] = []
+        mode["leak_raw_calls"] = 0
+        r2 = groups.learned_for(state, mats, 0)
+        check(sorted(calls) == ["min", "raw"] and "LEAK" not in (r2["raw"][0] / "SKILL.md").read_text(),
+              f"cached leak reused: {calls}")
+        # 3 leaking pairs in a row: stop
+        calls[:] = []
+        mode["leak_raw_calls"] = 99
+        try:
+            groups.learned_for(state, mats, 1)
+            check(False, "3 leaking pairs accepted")
+        except RuntimeError:
+            pass
+        check(calls.count("raw") == 3, f"tries {calls}")
+    finally:
+        groups.le.run_learn, groups.materials.leak_check = saved
+
+
 def test_material_rule():
     """HANDOFF decision 52: min materials = accepted, cheaper AND shorter than the human proof;
     the rule names the dirs; check() refuses dirs whose tasks differ from the rule's."""

@@ -102,7 +102,9 @@ def learned_for(state: Path, mats: dict[str, Path], sample: int) -> dict[str, tu
     `sample`, cached by content hash of (procedure, materials) and the sample index. Both kinds of
     a sample are learned together (decision 50), under a lock: unless both cached runs are usable
     and carry the same pair_id, both are relearned, back to back; a failure of either (void, no
-    SKILL.md, non-zero exit) leaves neither cached."""
+    SKILL.md, non-zero exit) leaves neither cached. A pair with a verbatim human-proof line in
+    either kind's output is discarded whole and relearned, at most LEARN_PAIR_TRIES pairs
+    (HANDOFF decision 53)."""
     import fcntl
     if set(mats) != {"raw", "min"}:
         raise ValueError("raw and min are learned together (decision 50)")
@@ -115,44 +117,77 @@ def learned_for(state: Path, mats: dict[str, Path], sample: int) -> dict[str, tu
         spots[kind] = (h, root / f"{kind}_{h}_s{sample}", root / f"{kind}_{h}_s{sample}.json")
     with (root / ".lock").open("a") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
-        st = {k: _learned_ok(o, i) for k, (_, o, i) in spots.items()}
-        pairs = {pid for _, pid in st.values()}
-        if any(why for why, _ in st.values()) or len(pairs) != 1 or None in pairs:
-            for _, o, i in spots.values():
-                shutil.rmtree(o, ignore_errors=True)
-                i.unlink(missing_ok=True)
-            order = ["raw", "min"] if sample % 2 == 0 else ["min", "raw"]
-            pair_id = secrets.token_hex(6)
-            infos = {}
-            for kind in order:
-                h, o, _ = spots[kind]
-                infos[kind] = le.run_learn(state / "learning", mats[kind], o,
-                                           root / f"scratch_{h}_s{sample}_{len(infos)}")
-                infos[kind]["t_end"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            bad = {k: ("void" if v.get("void") else f"rc {v.get('rc')}" if v.get("rc") != 0 else "no SKILL.md")
-                   for k, v in infos.items() if v.get("void") or v.get("rc") != 0 or not _skill(spots[k][1])}
-            if bad:
-                for _, o, _i in spots.values():
-                    shutil.rmtree(o, ignore_errors=True)
-                (root / f"failed_s{sample}_{int(time.time())}.json").write_text(
-                    json.dumps(infos, indent=1, default=str))
-                raise RuntimeError(f"learning sample {sample} failed ({bad}): the group would be G4; nothing cached")
-            for kind, (_, _, i) in spots.items():
-                i.write_text(json.dumps({**infos[kind], "order": order, "sample": sample, "pair_id": pair_id},
-                                        indent=1))
+        for attempt in range(LEARN_PAIR_TRIES):
+            _learn_pair(state, mats, sample, spots, root)
+            # R4 F11: no E/L human-proof line verbatim. HANDOFF decision 53: a pair with a leak in
+            # either kind is discarded whole (kernel-private copy, hashes logged) and relearned.
+            leaks = {kind: materials.leak_check(o) for kind, (_, o, _i) in spots.items()}
+            if not any(leaks.values()):
+                break
+            _discard_leaked_pair(spots, sample, leaks, root)
+        else:
+            raise RuntimeError(f"learning sample {sample}: a leak in each of {LEARN_PAIR_TRIES} learned pairs")
     res = {}
+    n_discarded = sum(1 for l in (root / f"leaked_s{sample}.jsonl").read_text().splitlines() if l.strip()) \
+        if (root / f"leaked_s{sample}.jsonl").exists() else 0
     for kind, (h, o, i) in spots.items():
-        leaks = materials.leak_check(o)  # R4 F11: no E/L human-proof line verbatim
-        if leaks:
-            raise RuntimeError(f"leak in learned {kind} (sample {sample}): {leaks[:3]}")
         rec = json.loads(i.read_text())
         res[kind] = (o, {"dir": str(o), "hash": h, "sample": sample, "learning_hash": lh, "pair_id": rec["pair_id"],
                          "order": rec.get("order"), "t_end": rec.get("t_end"),
                          "materials": str(mats[kind]), "materials_hash": le.tree_hash(mats[kind]),
-                         "skill_chars": len(_skill(o))})
+                         "skill_chars": len(_skill(o)), "leaked_pairs_discarded": n_discarded})
     if _skill(res["raw"][0]) == _skill(res["min"][0]):
         raise RuntimeError(f"learning sample {sample}: identical skills from raw and min materials")
     return res
+
+
+LEARN_PAIR_TRIES = 3  # HANDOFF decision 53
+
+
+def _discard_leaked_pair(spots: dict, sample: int, leaks: dict, root: Path) -> None:
+    """Move both kinds of a leaking pair to RUN/kernel_private/groups_leaked/ (not meta-visible)
+    and log the pair with needle hashes only (decision 53)."""
+    pid = json.loads(next(iter(spots.values()))[2].read_text()).get("pair_id")
+    dest = paths.RUN / "kernel_private" / "groups_leaked" / f"s{sample}_{pid}_{int(time.time())}"
+    dest.mkdir(parents=True, exist_ok=True)
+    for kind, (_, o, i) in spots.items():
+        if o.exists():
+            shutil.move(str(o), str(dest / o.name))
+        if i.exists():
+            shutil.move(str(i), str(dest / i.name))
+    with (root / f"leaked_s{sample}.jsonl").open("a") as f:
+        f.write(json.dumps({"t": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "sample": sample,
+                            "pair_id": pid, "leaks": {k: v for k, v in leaks.items()},
+                            "kinds_leaking": sorted(k for k, v in leaks.items() if v)}) + "\n")
+
+
+def _learn_pair(state: Path, mats: dict, sample: int, spots: dict, root: Path) -> None:
+    """Relearn both kinds of `sample` unless both cached runs are usable with one pair_id."""
+    st = {k: _learned_ok(o, i) for k, (_, o, i) in spots.items()}
+    pairs = {pid for _, pid in st.values()}
+    if any(why for why, _ in st.values()) or len(pairs) != 1 or None in pairs:
+        for _, o, i in spots.values():
+            shutil.rmtree(o, ignore_errors=True)
+            i.unlink(missing_ok=True)
+        order = ["raw", "min"] if sample % 2 == 0 else ["min", "raw"]
+        pair_id = secrets.token_hex(6)
+        infos = {}
+        for kind in order:
+            h, o, _ = spots[kind]
+            infos[kind] = le.run_learn(state / "learning", mats[kind], o,
+                                       root / f"scratch_{h}_s{sample}_{len(infos)}")
+            infos[kind]["t_end"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        bad = {k: ("void" if v.get("void") else f"rc {v.get('rc')}" if v.get("rc") != 0 else "no SKILL.md")
+               for k, v in infos.items() if v.get("void") or v.get("rc") != 0 or not _skill(spots[k][1])}
+        if bad:
+            for _, o, _i in spots.values():
+                shutil.rmtree(o, ignore_errors=True)
+            (root / f"failed_s{sample}_{int(time.time())}.json").write_text(
+                json.dumps(infos, indent=1, default=str))
+            raise RuntimeError(f"learning sample {sample} failed ({bad}): the group would be G4; nothing cached")
+        for kind, (_, _, i) in spots.items():
+            i.write_text(json.dumps({**infos[kind], "order": order, "sample": sample, "pair_id": pair_id},
+                                    indent=1))
 
 
 def material_tasks(mat: Path) -> list[str]:

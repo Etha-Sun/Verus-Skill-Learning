@@ -645,6 +645,25 @@
       - 这样两种材料差别很小：每题平均约 +8/−7 行，成本 gm 0.64，大小 0.94。检验力低，第 3 组对第 2 组如果没有差别，只算“不能下结论”，不算推翻主张。
       - 原规则下“最便宜的输出反而更长”作为关于剪枝器的发现单独报告，不改研究叙事。
     - r017 的学习门槛是在 10 题材料上通过的。学习流程不依赖题数，不需要重过门槛；阶段 3 本来就会在新材料上重新学（K=2）。
+53. **阶段 3 学到的 skill 含人写证明原行时，整对丢弃重学**（2026-12-11 16:55，冻结之后的框架改动，在任何 DeepSeek episode 开跑之前定下）：
+    - **事实**：阶段 3 第一次开跑（16:47）在学习这一步就停了，没有跑任何 episode。
+      - 样本 0 的原始材料 skill 里有 2 行和 L 的人写证明逐字相同（泄漏检查 R4 F11）：`let step = choose |step| cluster.next_step(s, s_prime, step);` 和 `combine_spec_entails_always_n!(`。
+      - 这两行都是 Anvil（AC 项目）的惯用写法，5 题原始材料里一题 AC 都没有，所以是 Claude 凭自己的知识写出来的，不是从材料里抄的。
+      - 同一对里精简材料的 skill 没有泄漏。
+      - 原来的代码遇到泄漏就报错退出，而泄漏的这一对已经缓存，重跑会一直卡在同一个泄漏上。
+    - **规则**：
+      - 学完一对（两种材料各学一次）之后做泄漏检查。任一种有泄漏，就整对丢弃（两种都丢），重新学一对。
+      - 每个样本最多学 3 对；3 对都泄漏就停下，不跑。
+      - 丢弃的那对移到 `RUN/kernel_private/groups_leaked/`（元 agent 看不到），`RUN/groups/learned/leaked_s<样本>.jsonl` 只记针的哈希。
+      - 每个样本丢了几对，写进 skill 记录的 `leaked_pairs_discarded`，报告照实写。
+      - 已经缓存但有泄漏的一对同样丢弃，不复用。
+    - **理由**：
+      - 红线是“解题 agent 不碰任何人写证明”，泄漏检查不能放松。
+      - 只重学有泄漏的那一种，两种 skill 就不是同一时间、同一顺序学出来的了（决定 50 的成对规则），所以整对丢。
+      - 是否丢弃只看泄漏检查，不看任何解题结果；这时还没有一个 episode。
+      - 这会偏向挑出不逐字写 Anvil 惯用写法的 skill，但这正是红线要求的。报告写明丢了几对、是哪一种泄漏。
+    - 代码：`groups.learned_for`、`_learn_pair`、`_discard_leaked_pair`、`LEARN_PAIR_TRIES = 3`；测试 `test_groups_leak_relearn`（18/18 通过，循环空跑通过）。judge 和 kernel 哈希不变，groups.py 不在其中。
+    - 冻结之后的改动：files_sha 变了，在 framework_changes.jsonl 登记，`start_stage3_groups.sh` 改成接受冻结的 files_sha，或者冻结之后按决定 53 登记过的 files_sha。阶段 3 的审核要复核这一条。
 
 ## DeepSeek 预算（$100，研究开始时 USD 余额 466.06）
 
