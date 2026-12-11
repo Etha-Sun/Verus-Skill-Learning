@@ -219,3 +219,23 @@
 | 复审 9 | 二 | 可选：report.py 把门槛配置当成学习保留；对决两臂都通过时的说法；落地脚本没核对 hash；compose 的 PermissionError | 全部采纳 |
 
 修完后没有第三轮：剩下的都不阻断第 15 轮，修改都是审核者给出的做法（决定 45 的收敛规则）。在 c134cb6 加补丁的干净副本上：test_loop_dryrun 5/5（含门槛、22 个停滞用例、备用流程），judge hash 和 kernel_hash 不变。
+
+## R9 决定 50 的审核：学习流程对称性、阶段 3 前置代码（2026-12-11 04:00–04:30，2 个独立审核者，各一轮）
+
+原文：`RUN/audit/d50_symmetry_audit_learning_05e84128.md`（对称性，结论“有不对称但可修”），`RUN/audit/d50_stage3_prereq_review.md`（0fbfecf、11b8f38，结论“同意，需修改”）。
+
+| id | 来源 | 问题 | 处理 |
+|---|---|---|---|
+| S-F1 | 对称性 | 阻断：沙箱按原路径绑定材料、输出、scratch，路径名带种类；嵌套 claude 的系统提示里有 `learn_scratch_min` | 内核一侧修（不动元 agent 的 learn）：在 `RUN/learn_runs/<随机名>/` 下跑，材料用副本；真沙箱里用假 learn 验证过路径不带种类（11b8f38） |
+| S-F2 | 对称性 | 应修：两种材料分别缓存，可能来自不同会话 | 同一样本两种材料背靠背一起学，任一失败都不缓存（11b8f38），后来加 pair_id（47f471f） |
+| S-备注 | 对称性 | 每种材料只采样一次 LLM | 我加 K=2 个学习样本，rep r 用样本 r mod 2（11b8f38） |
+| P-F1 | 前置 | 只跑 G2 或 G3 时单独学一种材料并缓存，之后和另一种的旧缓存配对 | 拒绝只含其中一组的运行；两种材料带同一个 pair_id，命中缓存要求 pair_id 相同（47f471f） |
+| P-F2 | 前置 | 材料里的 meta.json 暴露种类，copytree 保留 mtime | 副本不带 meta.json，不保留 mtime（47f471f） |
+| P-F3 | 前置 | learned_for 的缓存没加锁 | 整段加 flock（47f471f） |
+| P-F4 | 前置 | “剔除不足 2 个 rep 的任务与结果无关”不完全成立；续跑会把旧 episode 和新 episode 配对；G2/G3 先后不平衡 | 改 docstring；每组报告 infra 重试数；每个比较同时给不剔除的版本（no_drop）；续跑时没全部完成的 slot 整个重跑；G2/G3 先后在每个 rep 内平衡（47f471f） |
+| P-F5 | 前置 | 合并两个样本的检验只对这 2 份 skill 成立 | docstring 和 summary 写明“以这 K 份 skill 为条件”；每个样本单独的 G3 对 G2 方向和是否同号（47f471f）；报告照写 |
+| P-F6 | 前置 | 测试缺口 | 加 flash 端到端、模型记录后出现、价格覆盖、staging（路径、meta.json、mtime、出错清理）、配对规则、slot 重跑、顺序平衡、pair_id、rc 失败、groups.main 两样本端到端；test_accounting 16/16（47f471f） |
+| P-N1–N11 | 前置 | 顺序平衡、K 奇数、样本按位置映射、K 检查、rc 没查、post-hoc 目录不带模型、出错不清理、统一价、未知模型、p95 混模型 | N1–N5、N7–N11 采纳（47f471f）；N6（各指标的 key 集合不同）、N12（按请求开始时间判断峰时）、N13（同一题 8 个 episode 同时起，内存峰值）、N14（skill 长度影响 token 指标）写进报告的注意事项 |
+
+另外：test_scan_transcript 因为 r016 的真实命中（元 agent 在 Bash 自检里写出了扫描正则的词，该轮已作废）失败，把 r016 加进 KNOWN_HITS（8afd09c），和决定 49 加 r008 一样。
+修完后没有第二轮：都是审核者给出的做法，没有阻断问题（决定 45 的收敛规则）；阶段 2 审核时会把这些改动一起交给阶段审核者。

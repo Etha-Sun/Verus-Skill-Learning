@@ -572,7 +572,8 @@
           - 用一个只打印路径的假 learn 在真沙箱里验证过：pwd、参数、TMPDIR 里都没有 min/raw。
         - F2（应修）：两种材料按种类分别缓存，一种失败时另一种的缓存留着，重跑后两份 skill 可能来自不同的会话、CLI 版本或日期。改成同一个样本的两种材料背靠背一起学（先后顺序按样本交替），任一失败就都不缓存。
         - 我加的一条（审核的备注引出来的）：每种材料只采样一次 LLM，种类效应和采样方差完全混在一起。改成每种材料学 K=2 个样本，第 i 个 rep 用样本 i mod 2，G2、G3 在同一个 (题, rep) 上用同序号的样本，比较时合并，另外按样本分别列描述性结果。只多花 Claude 额度（每次约 2 分钟），不多花 DeepSeek。组的定义不变：同一个学习流程、同样的材料题目。
-        - 阶段 3 前置代码（0fbfecf、11b8f38）的独立审核已派出，结果出来前不开跑。
+        - 阶段 3 前置代码（0fbfecf、11b8f38）的独立审核：同意，需修改（6 条应修、14 条小问题），全部处理见 REVIEW_LOG R9，修改在 47f471f、8afd09c。
+        - 阶段 3 开跑时的注意事项（来自审核）：同一题的 8 个 episode 会同时起，盯内存；报告 token 指标时同时给两种 skill 的长度；summarize、paired、post-hoc 用的 (题, rep) 集合不同，报告时写明。
       - 经典思想复盘：`mapping.py pack` 打包了 7 个保留的改动（r002、r003、r007、r017、r019、r023、r025），两位独立复盘者的结果在 `RUN/mapping/review_{A,B}.json`，一致率：主对应 6/7，主对应加等级 5/7。汇总和报告采用的判定在 `RUN/mapping/summary_d50.md`（不一致时取较低等级）。
         - r002：ddmin 和 stability-testing 并列，记为变体。r003：strength-reduction，变体。r007：lemma-extraction，变体。r017：experience-compression，变体。r019：hill-climbing，变体。r023：evaluation-cascade，完全对应。r025：explicit-instantiation，变体。
         - 动机来源两位都标为 both。
