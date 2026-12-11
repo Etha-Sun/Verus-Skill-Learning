@@ -400,7 +400,8 @@ def run_stubbed(out: Path, jobs_tasks: list[str], behaviour: dict, *, model="m1"
         if b == "fail_once":
             b = "fail" if sum(1 for c in calls if c[0] == t) == 1 else "ok"
         status = 503 if b == "fail" else 200
-        log = out_dir / "usage.jsonl"
+        # the batch's log (decision 50: models other than deepseek-v4-pro log to usage__MODEL.jsonl)
+        log = out_dir / ("usage.jsonl" if model == batch.DEFAULT_LOG_MODEL else f"usage__{model}.jsonl")
         with log.open("a") as f:
             f.write(json.dumps({"kind": "start", "id": seq[0], "tag": tag, "t": time.time()}) + "\n")
             if status == 200:
@@ -547,14 +548,22 @@ def test_groups_bookkeeping():
         blk = jobs[4 * i:4 * i + 4]
         check(len({(j[2], j[3]) for j in blk}) == 1, "a (task, rep) is not scheduled together")
         check([j[0].name for j in blk][0] == ["G1", "G2", "G3", "G4"][i % 4], "order not rotated")
+    # decision 50: task-major, both reps of A before B
+    check([(j[2], j[3]) for j in jobs[::4]] == [("A", 100), ("A", 101), ("B", 100), ("B", 101)],
+          f"queue not task-major: {[(j[2], j[3]) for j in jobs[::4]]}")
     one_rep = {(t, 100): ep_(t, 100, True, actor_wall=1.0) for t in "ABC"}
     r = groups.paired(one_rep, {k: ep_(*k, False, actor_wall=1.0) for k in one_rep})
-    check("refused" in r, "comparison on 1 rep per task not refused")
+    check("refused" in r and r["dropped_tasks"] == ["A", "B", "C"], f"comparison on 1 rep per task not refused: {r}")
     two = {(t, rp): ep_(t, rp, True, actor_wall=1.0) for t in "ABC" for rp in (100, 101)}
     other = {**{k: ep_(*k, False, actor_wall=1.0) for k in two}, ("A", 100): {"task_id": "A", "repeat": 100,
                                                                                "solved": False, "incomplete": "spend cap"}}
     r = groups.paired(two, other)
-    check("refused" in r, "A has one usable rep: refused")
+    check("refused" not in r and r["dropped_tasks"] == ["A"] and r["pairs"] == 4 and r["n_tasks"] == 2
+          and r["reps_per_task_min"] == 2 and r["wins"] == 4 and r["before_drop"]["incomplete"],
+          f"A has one usable rep: dropped, B and C compared: {r}")
+    # a task missing from one group entirely (never queued before the cap) is dropped too
+    r = groups.paired(two, {k: v for k, v in other.items() if k[0] != "C"})
+    check("refused" not in r and r["dropped_tasks"] == ["A", "C"] and r["pairs"] == 2, f"C missing: {r}")
     s = groups.summarize({"G2": two, "G3": other})
     check(s["_grid"]["keys_usable_in_all"] == 5 and s["_grid"]["incomplete"], f"summary grid {s['_grid']}")
     check(s["G2"]["episodes"] == s["G3"]["episodes"] == 5, "groups summarized on different keys")
@@ -600,6 +609,35 @@ def test_list_prices_and_transient_resets():
     check(abs(pk - (2.9 * 0.044 + 0.1 * 1.32 + 0.05 * 3.96)) < 1e-9, f"peak cost {pk}")
     check(abs(batch.token_cost(u, mon_off) - pk / 2) < 1e-9, "off-peak is half")
     check(abs(batch.token_cost(u) - pk) < 1e-9, "unknown time is priced as peak")
+    # decision 50: per-model prices; a log's model is recorded next to it
+    fk = batch.token_cost(u, mon_peak, "deepseek-flash")
+    check(abs(fk - (2.9 * 0.006 + 0.1 * 0.30 + 0.05 * 1.20)) < 1e-9, f"flash peak cost {fk}")
+    check(abs(batch.token_cost(u, mon_off, "deepseek-v4-flash") - fk / 2) < 1e-9, "legacy flash name, off-peak")
+    check(abs(batch.token_cost(u, mon_peak, "some-new-model") - pk) < 1e-9, "unknown model: dearest prices")
+    lg = TMP / "permodel" / "usage.jsonl"
+    check(batch.log_model(lg) == "deepseek-v4-pro", "unrecorded log is v4-pro")
+    batch.set_log_model(lg, "deepseek-flash")
+    check(batch.log_model(lg) == "deepseek-flash", "recorded model")
+    batch.set_log_model(lg, "deepseek-flash")
+    try:
+        batch.set_log_model(lg, "deepseek-v4-pro")
+        check(False, "a log took a second model")
+    except RuntimeError:
+        pass
+    lg.write_text(json.dumps({"tag": "x", "t": mon_off, "t0": mon_off,
+                              "usage": {"input_tokens": 3_000_000, "output_tokens": 50_000,
+                                        "input_tokens_details": {"cached_tokens": 2_900_000}}}) + "\n")
+    check(abs(batch.log_cost_since(lg, 0) - fk / 2) < 1e-9, "flash log priced at flash prices")
+    check(abs(batch._scan_log(lg, 0)[0] - fk / 2) < 1e-9, "flash log scanned at flash prices")
+    old = TMP / "permodel_old" / "usage.jsonl"
+    old.parent.mkdir(parents=True)
+    old.write_text(lg.read_text())
+    try:
+        batch.set_log_model(old, "deepseek-flash")
+        check(False, "flash recorded on a log with unrecorded (v4-pro) records")
+    except RuntimeError:
+        pass
+    check(abs(batch._scan_log(old, 0)[0] - pk / 2) < 1e-9, "unrecorded log priced as v4-pro")
     log = TMP / "transient.jsonl"
     recs = [{"kind": "start", "id": 1, "tag": "e"}, {"kind": "request", "id": 1, "tag": "e", "t0": 10.0, "t": 10.1,
                                                      "status": None, "error": "ConnectionResetError: [Errno 104] x"},

@@ -27,6 +27,13 @@ R3 revisions (accounting review):
 - every comparison is paired over the (task, rep) keys usable in both groups and reports
   the pairs, reps per task and an incomplete flag; it is refused with fewer than 2 reps
   per task; summarize() uses the keys usable in every group;
+- HANDOFF decision 50 (stage-3 prerequisites, 2026-12-11): the queue is task-major (all reps of
+  a task, each with every group, before the next task), so a spend-cap stop leaves whole tasks
+  run, not a first rep of every task; a comparison drops the tasks with fewer than 2 usable
+  pairs (listed in dropped_tasks; the cap stops by queue position, infra errors are retried
+  regardless of the outcome, so neither depends on a result) and is refused when no task is
+  left; each model has its own usage log (batch.run_jobs: episodes/usage.jsonl for deepseek-v4-pro,
+  episodes/usage__MODEL.jsonl otherwise), priced at that model's prices;
 - post-hoc pruning reads edir/final_judged.rs (written by the kernel after the verdict and
   after the hook) as a regular file and requires its sha to equal the result's candidate_sha.
 
@@ -80,10 +87,11 @@ def material_tasks(mat: Path) -> list[str]:
 
 
 def interleave(cfgs: dict[str, Path], outs: dict[str, Path], ids: list[str], reps: list[int]) -> list[tuple]:
-    """Jobs (config, out, task, rep): the groups of one (task, rep) consecutive, order rotated."""
+    """Jobs (config, out, task, rep): task-major (decision 50), the groups of one (task, rep)
+    consecutive, order rotated."""
     order, jobs, k = list(cfgs), [], 0
-    for rep in reps:
-        for t in ids:
+    for t in ids:
+        for rep in reps:
             rot = order[k % len(order):] + order[:k % len(order)]
             jobs += [(cfgs[g], outs[g], t, rep) for g in rot]
             k += 1
@@ -161,11 +169,25 @@ def summarize(groups: dict) -> dict:
 
 
 def paired(x: dict, y: dict) -> dict:
-    c = le.compare(x, y)
-    if c["reps_per_task_min"] < MIN_REPS:
-        return {"refused": f"fewer than {MIN_REPS} reps per task among the usable pairs",
+    """le.compare on the tasks with at least MIN_REPS (task, rep) keys usable in both groups;
+    the other tasks are dropped and listed (decision 50). Refused when no task is left."""
+    allk = set(x) | set(y)
+    usable: dict[str, int] = {}
+    for k in allk:
+        if not le._bad(x.get(k)) and not le._bad(y.get(k)):
+            usable[k[0]] = usable.get(k[0], 0) + 1
+    dropped = sorted({k[0] for k in allk if usable.get(k[0], 0) < MIN_REPS})
+    whole = le.compare(x, y)
+    c = le.compare({k: v for k, v in x.items() if k[0] not in dropped},
+                   {k: v for k, v in y.items() if k[0] not in dropped})
+    c.update(dropped_tasks=dropped, n_dropped_tasks=len(dropped),
+             before_drop={k: whole[k] for k in ("pairs", "n_tasks", "reps_per_task_min", "incomplete",
+                                                "n_incomplete", "incomplete_reasons")})
+    if not c["pairs"] or c["reps_per_task_min"] < MIN_REPS:
+        return {"refused": f"no task with {MIN_REPS} usable reps in both groups",
                 **{k: c[k] for k in ("pairs", "n_tasks", "reps_per_task_min", "reps_per_task_hist", "incomplete",
-                                     "n_incomplete", "incomplete_reasons")}}
+                                     "n_incomplete", "incomplete_reasons", "dropped_tasks", "n_dropped_tasks",
+                                     "before_drop")}}
     return c
 
 

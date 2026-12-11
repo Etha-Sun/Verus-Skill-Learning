@@ -107,12 +107,21 @@ def study_start_t() -> float:
 
 # DeepSeek list prices of deepseek-v4-pro, USD per million tokens (api-docs.deepseek.com,
 # read 2026-12-07): peak hours (01:00-04:00 and 06:00-10:00 UTC, Monday-Friday) cost twice
-# the off-peak rate. Chinese public holidays (off-peak) are priced as peak, and the cheaper
-# deepseek-flash is priced as v4-pro: both errors overestimate. Checked against the balance:
-# the aborted baseline v1 (peak) and the first 15 episodes of baseline G0 (off-peak).
+# the off-peak rate. Chinese public holidays (off-peak) are priced as peak: an overestimate.
+# Checked against the balance: the aborted baseline v1 (peak) and the first 15 episodes of
+# baseline G0 (off-peak).
 # Override in RUN/budget.json {"price_usd_per_mtok": {"cached": .., "uncached": .., "output": ..}}
-# (then a flat price at all hours).
+# (then a flat price at all hours, for every model).
 PRICES = {"cached": 0.044, "uncached": 1.32, "output": 3.96}  # peak
+# Per-model prices (HANDOFF decision 49 B / 50, 2026-12-11): deepseek-flash list prices (same page,
+# read 2026-12-11; same peak hours, off-peak half). Every usage log belongs to one model: run_jobs
+# logs a model other than deepseek-v4-pro to usage__MODEL.jsonl, records the model next to the log
+# (<log stem>.model) before its proxy starts and refuses a log that belongs to another model. A log without a record is priced as deepseek-v4-pro (every log before
+# 2026-12-11 is); an unknown model is priced at the dearest known price of each kind (overestimate).
+MODEL_PRICES = {"deepseek-v4-pro": PRICES,
+                "deepseek-flash": {"cached": 0.006, "uncached": 0.30, "output": 1.20}}  # peak
+MODEL_ALIASES = {"deepseek-v4-flash": "deepseek-flash"}  # legacy name, served at flash prices
+DEFAULT_LOG_MODEL = "deepseek-v4-pro"
 PEAK_UTC_HOURS = ((1, 4), (6, 10))
 
 
@@ -126,26 +135,58 @@ def budget_cfg() -> dict:
     return json.loads(b.read_text()) if b.exists() else {}
 
 
-def prices(t: float | None = None) -> dict:
+def model_prices(model: str = DEFAULT_LOG_MODEL) -> dict:
+    """Peak list prices of `model` (unknown: the dearest known price of each kind)."""
+    m = MODEL_ALIASES.get(model, model)
+    if m in MODEL_PRICES:
+        return MODEL_PRICES[m]
+    return {k: max(p[k] for p in MODEL_PRICES.values()) for k in PRICES}
+
+
+def prices(t: float | None = None, model: str = DEFAULT_LOG_MODEL) -> dict:
     flat = budget_cfg().get("price_usd_per_mtok")
     if flat:
         return {**PRICES, **flat}
     f = 1.0 if t is None or is_peak(t) else 0.5
-    return {k: v * f for k, v in PRICES.items()}
+    return {k: v * f for k, v in model_prices(model).items()}
 
 
-def token_cost(u: dict, t: float | None = None) -> float:
-    pr = prices(t)
+def log_model_file(log: Path) -> Path:
+    return log.parent / (log.stem + ".model")
+
+
+def log_model(log: Path) -> str:
+    """The model whose requests `log` records (DEFAULT_LOG_MODEL where none was recorded)."""
+    f = log_model_file(log)
+    m = f.read_text().strip() if f.exists() else ""
+    return m or DEFAULT_LOG_MODEL
+
+
+def set_log_model(log: Path, model: str) -> None:
+    """Record `model` as the model of `log`; a log belongs to one model (its prices)."""
+    f = log_model_file(log)
+    if f.exists():
+        if f.read_text().strip() != model:
+            raise RuntimeError(f"usage log {log} belongs to {f.read_text().strip()}, not {model}: use another log dir")
+        return
+    if log.exists() and log.stat().st_size and model != DEFAULT_LOG_MODEL:
+        raise RuntimeError(f"usage log {log} has records of an unrecorded model (priced as {DEFAULT_LOG_MODEL})")
+    log.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(model + "\n")
+
+
+def token_cost(u: dict, t: float | None = None, model: str = DEFAULT_LOG_MODEL) -> float:
+    pr = prices(t, model)
     cached = u.get("cached_tokens", 0)
     return (cached * pr["cached"] + max(0, u.get("input_tokens", 0) - cached) * pr["uncached"]
             + u.get("output_tokens", 0) * pr["output"]) / 1e6
 
 
-def usage_cost(u: dict, t: float | None = None) -> float:
+def usage_cost(u: dict, t: float | None = None, model: str = DEFAULT_LOG_MODEL) -> float:
     """Cost of one logged usage object (Responses shape; the proxy normalizes Chat Completions),
-    priced at the request's start time t (None: peak)."""
+    priced at the request's start time t (None: peak) at `model`'s prices."""
     return token_cost({"input_tokens": u.get("input_tokens", 0) or 0, "output_tokens": u.get("output_tokens", 0) or 0,
-                       "cached_tokens": (u.get("input_tokens_details") or {}).get("cached_tokens", 0) or 0}, t)
+                       "cached_tokens": (u.get("input_tokens_details") or {}).get("cached_tokens", 0) or 0}, t, model)
 
 
 def records(log: Path):
@@ -162,11 +203,12 @@ def records(log: Path):
 
 def log_cost_since(log: Path, t0: float) -> float:
     """Estimated cost of every response recorded in a proxy log after t0 (all tags)."""
-    return sum(usage_cost(x["usage"], x.get("t0") or x.get("t")) for x in records(log)
+    m = log_model(log)
+    return sum(usage_cost(x["usage"], x.get("t0") or x.get("t"), m) for x in records(log)
                if isinstance(x.get("usage"), dict) and x.get("t", 0) >= t0)
 
 
-_scan_cache: dict[str, list] = {}  # log -> [offset, t0, usd, {tag: usd}] (logs are append-only)
+_scan_cache: dict[str, list] = {}  # log -> [offset, t0, usd, {tag: usd}, model] (logs are append-only)
 
 
 def _scan_log(log: Path, t0: float) -> tuple[float, dict]:
@@ -177,8 +219,9 @@ def _scan_log(log: Path, t0: float) -> tuple[float, dict]:
             size = log.stat().st_size
         except FileNotFoundError:
             return 0.0, {}
-        if c is None or c[1] != t0 or size < c[0]:
-            c = [0, t0, 0.0, {}]
+        m = log_model(log)
+        if c is None or c[1] != t0 or size < c[0] or c[4] != m:
+            c = [0, t0, 0.0, {}, m]
         with open(log, "rb") as f:
             f.seek(c[0])
             data = f.read()
@@ -189,7 +232,7 @@ def _scan_log(log: Path, t0: float) -> tuple[float, dict]:
             except ValueError:
                 continue
             if isinstance(x, dict) and isinstance(x.get("usage"), dict) and x.get("t", 0) >= t0:
-                usd = usage_cost(x["usage"], x.get("t0") or x.get("t"))
+                usd = usage_cost(x["usage"], x.get("t0") or x.get("t"), m)
                 c[2] += usd
                 c[3][x.get("tag")] = c[3].get(x.get("tag"), 0.0) + usd
         c[0] += end
@@ -528,7 +571,9 @@ def run_jobs(jobs: list[tuple[Path, Path, str, int]], log_dir: Path, *, workers:
         allow_peak = not budget_cfg().get("offpeak_only", False)
     ep.prepare_kernel_ro()
     log_dir.mkdir(parents=True, exist_ok=True)
-    log = log_dir / "usage.jsonl"
+    # one usage log per model (decision 50): its records are priced at that model's prices
+    log = log_dir / ("usage.jsonl" if model == DEFAULT_LOG_MODEL else f"usage__{model}.jsonl")
+    set_log_model(log, model)  # before the first record
     register_log(log)
     px, port, token = start_proxy(log, model)
     bal0 = balance_usd()
