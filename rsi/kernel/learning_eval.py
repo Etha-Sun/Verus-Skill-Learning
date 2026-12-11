@@ -56,7 +56,9 @@ def run_learn(learning: Path, mat: Path, out: Path, scratch: Path, timeout_s: in
     "Primary working directory: .../learn_scratch_min/tmp/..." in its system prompt. Now the
     materials (a copy), the output dir and the scratch dir live in RUN/learn_runs/<random>/
     (mat, out, scratch); afterwards the output moves to `out`, and `scratch` gets run_dir.txt
-    (where the run's log and nested transcripts are)."""
+    (where the run's log and nested transcripts are). The copy leaves out every meta.json (min's
+    carry the pruner's per-task statistics, raw's only ratio 1.0: review D50 F2; rule 13 already
+    forbids reading them) and does not keep modification times."""
     if out.exists():
         shutil.rmtree(out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -64,20 +66,28 @@ def run_learn(learning: Path, mat: Path, out: Path, scratch: Path, timeout_s: in
     stage = paths.RUN / "learn_runs" / secrets.token_hex(8)
     smat, sout, sscr = stage / "mat", stage / "out", stage / "scratch"
     stage.mkdir(parents=True)
-    if sbx.irregular(mat):
-        raise PermissionError(f"non-regular files in the materials {mat}: {sbx.irregular(mat)[:5]}")
-    shutil.copytree(mat, smat, symlinks=True)
-    sout.mkdir()
-    (sscr / "tmp").mkdir(parents=True)
-    (scratch / "run_dir.txt").write_text(str(stage) + "\n")
-    t0 = time.monotonic()
-    # same sandbox as the meta-agent: allowlist network (Claude API only), kernel-made
-    # ~/.claude, whitelisted env, one claude-capable process at a time
-    nested: list = []
-    with (sscr / "learn.log").open("w") as lg:
-        rc, denied = meta.run_sandboxed([str(learning / "learn"), str(smat), str(sout)], sout, sscr,
-                                        [learning, smat], stdout=lg, stderr=subprocess.STDOUT, timeout_s=timeout_s,
-                                        nested=nested)
+    try:
+        if sbx.irregular(mat):
+            raise PermissionError(f"non-regular files in the materials {mat}: {sbx.irregular(mat)[:5]}")
+        for f in sorted(mat.rglob("*")):
+            if f.is_file() and f.name != "meta.json":
+                dst = smat / f.relative_to(mat)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(f, dst)
+        smat.mkdir(exist_ok=True)
+        sout.mkdir()
+        (sscr / "tmp").mkdir(parents=True)
+        (scratch / "run_dir.txt").write_text(str(stage) + "\n")
+        t0 = time.monotonic()
+        # same sandbox as the meta-agent: allowlist network (Claude API only), kernel-made
+        # ~/.claude, whitelisted env, one claude-capable process at a time
+        nested: list = []
+        with (sscr / "learn.log").open("w") as lg:
+            rc, denied = meta.run_sandboxed([str(learning / "learn"), str(smat), str(sout)], sout, sscr,
+                                            [learning, smat], stdout=lg, stderr=subprocess.STDOUT,
+                                            timeout_s=timeout_s, nested=nested)
+    finally:
+        shutil.rmtree(smat, ignore_errors=True)  # a copy (raw: L human proofs); the materials stay put
     # R4 F6: the learning procedure is scanned like a meta session; any sign of network use
     # outside the allowlist, forbidden paths, direct API / credential use voids its output
     flags = meta.scan_transcript(nested)
@@ -95,7 +105,6 @@ def run_learn(learning: Path, mat: Path, out: Path, scratch: Path, timeout_s: in
         shutil.rmtree(sout)
         sout.mkdir()
     shutil.move(str(sout), str(out))
-    shutil.rmtree(smat, ignore_errors=True)  # a copy; the materials stay where they are
     return {"rc": rc, "wall_s": round(time.monotonic() - t0, 1), "has_skill": (out / "SKILL.md").exists(),
             "irregular_removed": bad[:10], "void": void, "flags": {k: v[:10] for k, v in flags.items()},
             "denied": denied[:10], "nested_transcripts": nested, "run_dir": str(stage)}

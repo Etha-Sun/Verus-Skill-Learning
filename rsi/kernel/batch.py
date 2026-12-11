@@ -111,13 +111,16 @@ def study_start_t() -> float:
 # Checked against the balance: the aborted baseline v1 (peak) and the first 15 episodes of
 # baseline G0 (off-peak).
 # Override in RUN/budget.json {"price_usd_per_mtok": {"cached": .., "uncached": .., "output": ..}}
-# (then a flat price at all hours, for every model).
+# (then a flat price at all hours for deepseek-v4-pro, the model it was measured on; other models
+# keep their list prices) or {"price_usd_per_mtok": {MODEL: {"cached": .., ..}, ..}} (per model).
 PRICES = {"cached": 0.044, "uncached": 1.32, "output": 3.96}  # peak
 # Per-model prices (HANDOFF decision 49 B / 50, 2026-12-11): deepseek-flash list prices (same page,
 # read 2026-12-11; same peak hours, off-peak half). Every usage log belongs to one model: run_jobs
 # logs a model other than deepseek-v4-pro to usage__MODEL.jsonl, records the model next to the log
-# (<log stem>.model) before its proxy starts and refuses a log that belongs to another model. A log without a record is priced as deepseek-v4-pro (every log before
-# 2026-12-11 is); an unknown model is priced at the dearest known price of each kind (overestimate).
+# (<log stem>.model) before its proxy starts and refuses a log that belongs to another model. A
+# log without a record is priced as deepseek-v4-pro (every log before 2026-12-11 is); run_jobs
+# refuses a model without list prices here (review D50 N10); model_prices() of an unknown model
+# (a hand-made record) is the dearest known price of each kind.
 MODEL_PRICES = {"deepseek-v4-pro": PRICES,
                 "deepseek-flash": {"cached": 0.006, "uncached": 0.30, "output": 1.20}}  # peak
 MODEL_ALIASES = {"deepseek-v4-flash": "deepseek-flash"}  # legacy name, served at flash prices
@@ -143,10 +146,19 @@ def model_prices(model: str = DEFAULT_LOG_MODEL) -> dict:
     return {k: max(p[k] for p in MODEL_PRICES.values()) for k in PRICES}
 
 
+def known_model(model: str) -> bool:
+    return MODEL_ALIASES.get(model, model) in MODEL_PRICES
+
+
 def prices(t: float | None = None, model: str = DEFAULT_LOG_MODEL) -> dict:
     flat = budget_cfg().get("price_usd_per_mtok")
+    m = MODEL_ALIASES.get(model, model)
     if flat:
-        return {**PRICES, **flat}
+        if all(k in PRICES for k in flat):  # one flat price: deepseek-v4-pro's (review D50 N9)
+            if m == DEFAULT_LOG_MODEL:
+                return {**PRICES, **flat}
+        elif isinstance(flat.get(m), dict):
+            return {**model_prices(m), **flat[m]}
     f = 1.0 if t is None or is_peak(t) else 0.5
     return {k: v * f for k, v in model_prices(model).items()}
 
@@ -278,9 +290,11 @@ def episode_reserve_usd() -> float:
     if "episode_reserve_usd" in b:
         return float(b["episode_reserve_usd"])
     t0 = study_start_t()
-    per = sorted(v for p in study_logs() for v in _scan_log(p, t0)[1].values())
-    p95 = per[int(0.95 * (len(per) - 1))] if len(per) >= 20 else 0.0
-    return max(EP_RESERVE_USD, p95)
+    per: dict[str, list] = {}  # per model (review D50 N11: a cheap model must not lower the p95)
+    for p in study_logs():
+        per.setdefault(MODEL_ALIASES.get(log_model(p), log_model(p)), []).extend(_scan_log(p, t0)[1].values())
+    p95s = [sorted(v)[int(0.95 * (len(v) - 1))] for v in per.values() if len(v) >= 20]
+    return max([EP_RESERVE_USD] + p95s)
 
 
 def admit(est_usd: float, bal_usd: float | None, reserve_usd: float, in_flight: int, cap_usd: float) -> bool:
@@ -571,6 +585,8 @@ def run_jobs(jobs: list[tuple[Path, Path, str, int]], log_dir: Path, *, workers:
         allow_peak = not budget_cfg().get("offpeak_only", False)
     ep.prepare_kernel_ro()
     log_dir.mkdir(parents=True, exist_ok=True)
+    if not known_model(model):
+        raise ValueError(f"no list prices for model {model!r} (batch.MODEL_PRICES): the spend cap cannot price it")
     # one usage log per model (decision 50): its records are priced at that model's prices
     log = log_dir / ("usage.jsonl" if model == DEFAULT_LOG_MODEL else f"usage__{model}.jsonl")
     set_log_model(log, model)  # before the first record

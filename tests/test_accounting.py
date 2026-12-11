@@ -382,7 +382,7 @@ class FakeProc:
         pass
 
 
-def run_stubbed(out: Path, jobs_tasks: list[str], behaviour: dict, *, model="m1", effort="max", budget=1200,
+def run_stubbed(out: Path, jobs_tasks: list[str], behaviour: dict, *, model="deepseek-v4-pro", effort="max", budget=1200,
                 cap=1000.0, workers=1, reps=(0,)):
     """run_batch with a stubbed episode that writes proxy records like the real proxy."""
     calls = []
@@ -439,12 +439,15 @@ def run_stubbed(out: Path, jobs_tasks: list[str], behaviour: dict, *, model="m1"
 def test_reuse_and_infra_errors():
     setup_run(start_t="2099-01-01T00:00:00Z")  # nothing counts against the cap here
     out = paths.RUN / "episodes/reuse_test"
-    ok = {"kernel_hash": "khtest", "deps_hash": batch.deps_hash(), "model": "m1", "effort": "max", "budget": 1200}
-    check(batch.reuse_refusal(ok, kernel_hash="khtest", model="m1", effort="max", budget=1200) is None, "match")
-    for k, v in (("model", "m2"), ("effort", "low"), ("budget", 300), ("kernel_hash", "x"), ("deps_hash", "y")):
-        why = batch.reuse_refusal({**ok, k: v}, kernel_hash="khtest", model="m1", effort="max", budget=1200)
+    ok = {"kernel_hash": "khtest", "deps_hash": batch.deps_hash(), "model": "deepseek-v4-pro", "effort": "max",
+          "budget": 1200}
+    check(batch.reuse_refusal(ok, kernel_hash="khtest", model="deepseek-v4-pro", effort="max", budget=1200) is None,
+          "match")
+    for k, v in (("model", "deepseek-flash"), ("effort", "low"), ("budget", 300), ("kernel_hash", "x"), ("deps_hash", "y")):
+        why = batch.reuse_refusal({**ok, k: v}, kernel_hash="khtest", model="deepseek-v4-pro", effort="max",
+                                  budget=1200)
         check(why == f"{k} differs", f"reuse with other {k}: {why}")
-    check(batch.reuse_refusal({**ok, "infra_error": "x"}, kernel_hash="khtest", model="m1", effort="max",
+    check(batch.reuse_refusal({**ok, "infra_error": "x"}, kernel_hash="khtest", model="deepseek-v4-pro", effort="max",
                               budget=1200) == "infra_error", "infra_error reused")
     # first run: T1 ok, T2 fails once then succeeds, T3 always fails (bounded retries)
     res, calls = run_stubbed(out, ["T1", "T2", "T3"], {"T2": "fail_once", "T3": "fail"})
@@ -462,7 +465,7 @@ def test_reuse_and_infra_errors():
     check(sorted(c[0] for c in calls) == ["T3"], f"rerun calls {calls}")
     check(res.complete and all(r.get("_reused") for r in res if r["task_id"] != "T3"), "reuse")
     # other model / effort / budget: nothing reused, old results set aside
-    for kw in ({"model": "m2"}, {"effort": "low"}, {"budget": 300}):
+    for kw in ({"model": "deepseek-flash"}, {"effort": "low"}, {"budget": 300}):
         res, calls = run_stubbed(out, ["T1"], {}, **kw)
         check(calls == [("T1", 0)] and not res[0].get("_reused"), f"reused under {kw}")
         r = res[0]
@@ -544,10 +547,13 @@ def test_groups_bookkeeping():
     outs = {g: Path(f"/o/{g}") for g in cfgs}
     jobs = groups.interleave(cfgs, outs, ["A", "B"], [100, 101])
     check(len(jobs) == 16, "jobs")
+    firsts = set()
     for i in range(4):
         blk = jobs[4 * i:4 * i + 4]
         check(len({(j[2], j[3]) for j in blk}) == 1, "a (task, rep) is not scheduled together")
-        check([j[0].name for j in blk][0] == ["G1", "G2", "G3", "G4"][i % 4], "order not rotated")
+        check(sorted(j[0].name for j in blk) == ["G1", "G2", "G3", "G4"], "a group missing in a slot")
+        firsts.add(blk[0][0].name)
+    check(firsts == {"G1", "G2", "G3", "G4"}, f"order not rotated: firsts {firsts}")
     # decision 50: task-major, both reps of A before B
     check([(j[2], j[3]) for j in jobs[::4]] == [("A", 100), ("A", 101), ("B", 100), ("B", 101)],
           f"queue not task-major: {[(j[2], j[3]) for j in jobs[::4]]}")
@@ -623,9 +629,9 @@ def test_groups_learned_samples():
         calls.append(kind)
         out.mkdir(parents=True, exist_ok=True)
         if mode["void"] == kind:
-            return {"void": ["network"], "has_skill": False}
+            return {"void": ["network"], "has_skill": False, "rc": 0}
         (out / "SKILL.md").write_text(f"skill from {kind} #{len(calls)}\n")
-        return {"void": [], "has_skill": True}
+        return {"void": [], "has_skill": True, "rc": 1 if mode.get("rc_fail") == kind else 0}
 
     saved = groups.le.run_learn
     groups.le.run_learn = fake_learn
@@ -656,6 +662,29 @@ def test_groups_learned_samples():
         calls[:] = []
         groups.learned_for(state, mats, 1)
         check(sorted(calls) == ["min", "raw"], f"a lost cache relearned only one kind: {calls}")
+        # records of two different pairs: both relearned
+        r1 = groups.learned_for(state, mats, 1)
+        info = Path(str(r1["raw"][0]) + ".json")
+        rec = json.loads(info.read_text())
+        info.write_text(json.dumps({**rec, "pair_id": "other"}))
+        calls[:] = []
+        r1b = groups.learned_for(state, mats, 1)
+        check(sorted(calls) == ["min", "raw"] and r1b["raw"][1]["pair_id"] == r1b["min"][1]["pair_id"],
+              f"mixed pair accepted: {calls}")
+        # a non-zero exit fails the sample, nothing cached
+        mode["rc_fail"] = "raw"
+        _sh.rmtree(r1b["min"][0])
+        try:
+            groups.learned_for(state, mats, 1)
+            check(False, "rc 1 accepted")
+        except RuntimeError:
+            pass
+        check(not (r1b["raw"][0] / "SKILL.md").exists(), "a failed sample left a cached kind")
+        try:
+            groups.learned_for(state, {"raw": mats["raw"]}, 0)
+            check(False, "one kind learned alone")
+        except ValueError:
+            pass
     finally:
         groups.le.run_learn = saved
 
@@ -718,6 +747,220 @@ def test_list_prices_and_transient_resets():
     check(batch.infra_error(batch.proxy_requests(log, "e")) is not None, "reset at the end is an infra error")
     log.write_text("".join(json.dumps(r) + "\n" for r in [recs[0], {**recs[1], "t": 30.0}, recs[2], {**recs[3], "t0": 31.0, "t": 60.0}]))
     check(batch.infra_error(batch.proxy_requests(log, "e")) is not None, "a slow reset is an infra error")
+
+def test_flash_batch_end_to_end():
+    """decision 50 / review D50 F6: a flash batch logs to its own file at flash prices; the study
+    estimate adds pro and flash logs each at its own prices; an unknown model is refused."""
+    run = setup_run()
+    batch._scan_cache.clear()
+    (run / "budget.json").unlink(missing_ok=True)
+    for f in list(run.glob("episodes/*/usage*.jsonl")):
+        f.unlink()
+    batch.ledger().unlink(missing_ok=True)
+    out = run / "episodes/flash_test"
+    res, calls = run_stubbed(out, ["A", "B"], {}, model="deepseek-flash", cap=1000.0)
+    flog = out / "usage__deepseek-flash.jsonl"
+    check(flog.exists() and not (out / "usage.jsonl").exists(), "flash did not get its own log")
+    check(batch.log_model(flog) == "deepseek-flash" and str(flog.resolve()) in batch.ledger().read_text(),
+          "flash log not recorded / registered")
+    # each stub episode: 1M uncached input; the stub's t0 is now (peak or not): price both ways
+    pk = batch.prices(time.time(), "deepseek-flash")["uncached"] * 2
+    est = batch.study_token_estimate()
+    check(abs(est - pk) < 1e-6, f"flash estimate {est} vs {pk}")
+    res2, _ = run_stubbed(out, ["C"], {}, model="deepseek-v4-pro", cap=1000.0)
+    est2 = batch.study_token_estimate()
+    check(abs(est2 - pk - batch.prices(time.time(), "deepseek-v4-pro")["uncached"]) < 1e-6,
+          f"pro + flash estimate {est2}")
+    try:
+        run_stubbed(out, ["D"], {}, model="no-such-model", cap=1000.0)
+        check(False, "unknown model admitted")
+    except ValueError:
+        pass
+    # a model record that appears late invalidates the scan cache
+    lg = run / "episodes/late/usage.jsonl"
+    lg.parent.mkdir(parents=True, exist_ok=True)
+    lg.write_text(json.dumps({"tag": "x", "t": time.time(), "t0": time.time(),
+                              "usage": {"input_tokens": 1_000_000, "output_tokens": 0}}) + "\n")
+    a = batch._scan_log(lg, 0)[0]
+    batch.log_model_file(lg).write_text("deepseek-flash\n")
+    b = batch._scan_log(lg, 0)[0]
+    check(abs(b * batch.MODEL_PRICES["deepseek-v4-pro"]["uncached"] - a * 0.30) < 1e-9, f"late record: {a} -> {b}")
+    # flat override: deepseek-v4-pro only, or per model
+    (run / "budget.json").write_text(json.dumps({"price_usd_per_mtok": FLAT}))
+    check(batch.prices(None, "deepseek-v4-pro")["uncached"] == FLAT["uncached"]
+          and batch.prices(None, "deepseek-flash")["uncached"] == 0.30, "flat override applied to flash")
+    (run / "budget.json").write_text(json.dumps({"price_usd_per_mtok": {"deepseek-flash": {"uncached": 9.0}}}))
+    check(batch.prices(None, "deepseek-flash")["uncached"] == 9.0
+          and batch.prices(None, "deepseek-v4-pro")["uncached"] == 1.32, "per-model override")
+    (run / "budget.json").unlink()
+
+
+def test_run_learn_staging():
+    """decision 50 / review D50 F2, F6: the procedure gets kind-neutral paths, no meta.json, no
+    original mtimes; the output moves to the caller's dir; the copy is removed even on error."""
+    run = setup_run()
+    mat = TMP / "materials" / "min_abc123"
+    for tk in ("T1", "T2"):
+        (mat / tk).mkdir(parents=True, exist_ok=True)
+        (mat / tk / "proof.rs").write_text(f"proof {tk}\n")
+        (mat / tk / "meta.json").write_text('{"ratio_vs_human": 0.3}')
+        os.utime(mat / tk / "proof.rs", (1_000_000, 1_000_000))
+    seen = {}
+
+    def fake_sandboxed(cmd_tail, state, scratch, ro, *, stdout, stderr, timeout_s, nested=None, **kw):
+        seen.update(cmd=cmd_tail, state=state, scratch=scratch, ro=ro, tmp=scratch / "tmp")
+        smat = Path(cmd_tail[1])
+        seen["files"] = sorted(str(f.relative_to(smat)) for f in smat.rglob("*") if f.is_file())
+        seen["mtime"] = (smat / "T1/proof.rs").stat().st_mtime
+        (Path(cmd_tail[2]) / "SKILL.md").write_text("skill\n")
+        if seen.get("boom"):
+            raise OSError("boom")
+        return 0, []
+
+    saved = (le.meta.run_sandboxed, le.meta.scan_transcript)
+    le.meta.run_sandboxed = fake_sandboxed
+    le.meta.scan_transcript = lambda nested: {"network": [], "forbidden_paths": [], "exfil": []}
+    try:
+        out, scr = TMP / "learned" / "min_x", TMP / "learn_scratch_min"
+        info = le.run_learn(TMP / "learning", mat, out, scr)
+        shown = " ".join(map(str, [*seen["cmd"], seen["state"], seen["scratch"], *seen["ro"], seen["tmp"]]))
+        check(not any(w in shown for w in ("min", "raw")), f"kind visible to the procedure: {shown}")
+        check(seen["files"] == ["T1/proof.rs", "T2/proof.rs"], f"staged files {seen['files']}")
+        check(seen["mtime"] != 1_000_000, "mtime kept")
+        check((out / "SKILL.md").read_text() == "skill\n" and info["rc"] == 0, "output not moved")
+        stage = Path((scr / "run_dir.txt").read_text().strip())
+        check(stage.parent == run / "learn_runs" and not (stage / "mat").exists(), "staged copy left behind")
+        seen["boom"] = True
+        try:
+            le.run_learn(TMP / "learning", mat, TMP / "learned" / "min_y", TMP / "learn_scratch_min2")
+            check(False, "error swallowed")
+        except OSError:
+            pass
+        stage2 = Path((TMP / "learn_scratch_min2" / "run_dir.txt").read_text().strip())
+        check(not (stage2 / "mat").exists(), "staged copy left behind after an error")
+    finally:
+        le.meta.run_sandboxed, le.meta.scan_transcript = saved
+
+
+def test_groups_pairing_rules():
+    """decision 50 / review D50 F1, F4, N1, N3, N4: refusals, rerun of incomplete slots, G2/G3
+    order balance."""
+    for gs, reps, k, ok in ((["G2", "G4"], [100, 101], 2, False), (["G3"], [100, 101], 2, False),
+                            (["G1", "G4"], [100, 101, 102], 2, True), (["G2", "G3"], [100, 101], 1, False),
+                            (["G2", "G3"], [100, 102], 2, False), (["G2", "G3"], [100, 100, 101, 101], 2, False),
+                            (["G1", "G2", "G3", "G4"], [100, 101], 2, True),
+                            (["G2", "G3"], [100, 101, 102, 103], 2, True)):
+        try:
+            groups.check_groups(gs, reps, k)
+            check(ok, f"accepted {gs} {reps} K={k}")
+        except SystemExit:
+            check(not ok, f"refused {gs} {reps} K={k}")
+    cfgs = {g: Path(f"/c/{g}") for g in ("G1", "G2", "G3", "G4")}
+    ids = [f"T{i}" for i in range(30)]
+    jobs = groups.interleave(cfgs, {g: Path(f"/o/{g}") for g in cfgs}, ids, [100, 101])
+    for rep in (100, 101):
+        first = []
+        for i in range(0, len(jobs), 4):
+            blk = [j[0].name for j in jobs[i:i + 4]]
+            if jobs[i][3] == rep:
+                first.append(blk.index("G2") < blk.index("G3"))
+        check(14 <= sum(first) <= 16, f"rep {rep}: G2 before G3 in {sum(first)}/30 slots")
+    fc = {g: sum(1 for i in range(0, len(jobs), 4) if jobs[i][0].name == g) for g in cfgs}
+    check(max(fc.values()) - min(fc.values()) <= 2, f"first position unbalanced: {fc}")
+    # incomplete slots are rerun whole
+    root = TMP / "slots"
+    outs = {"G2": [root / "G2s0", root / "G2s1"], "G3": [root / "G3s0", root / "G3s1"]}
+    for g, o in outs.items():
+        for d in o:
+            d.mkdir(parents=True, exist_ok=True)
+    have = {("G2", "A", 100), ("G3", "A", 100), ("G2", "B", 101)}
+    for g, t_, r in have:
+        e = groups._pick(outs[g], r) / tasks.edir_name(t_, r)
+        e.mkdir(parents=True)
+        (e / "result.json").write_text("{}")
+    reusable = lambda o, t_, r: (o / tasks.edir_name(t_, r) / "result.json").exists()  # noqa: E731
+    reset = groups.reset_incomplete_slots(outs, ["A", "B"], [100, 101], reusable)
+    check(reset == [["B", 101]], f"slots reset {reset}")
+    check(not (outs["G2"][1] / tasks.edir_name("B", 101)).exists(), "the old half of B/101 kept")
+    check((outs["G2"][0] / tasks.edir_name("A", 100) / "result.json").exists(), "a complete slot was reset")
+
+
+def test_groups_main_two_samples():
+    """review D50 F6: groups.main end to end with K=2 learning samples (everything that would
+    spend money or call claude stubbed): configs and out dirs per sample, reps per sample, the
+    jobs, the pooled and per-sample comparisons, post-hoc dirs per rep."""
+    run = setup_run()
+    for kind in ("min", "raw"):
+        for tk in ("A", "B", "C"):
+            d = run / "materials" / f"{kind}_ph" / tk
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "proof.rs").write_text(f"{kind} {tk}\n")
+    state = TMP / "mstate"
+    (state / "learning").mkdir(parents=True, exist_ok=True)
+    (state / "learning/learn").write_text("#!/bin/sh\n")
+    n = [0]
+
+    def fake_learn(learning, mat, out, scratch, timeout_s=7200):
+        n[0] += 1
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "SKILL.md").write_text(f"skill {mat.name} {n[0]}\n")
+        return {"void": [], "rc": 0}
+
+    def fake_compose(state_, ld, dest, pipeline_from=None):
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / "SKILL.md").write_text((ld / "SKILL.md").read_text() if ld else "none\n")
+        return dest
+
+    prepared, jobs_seen, ph_calls = [], [], []
+
+    def fake_run_jobs(jobs, log_dir, **kw):
+        jobs_seen.extend(jobs)
+        done, items = {}, []
+        for cfg, out, tk, r in jobs:
+            g = out.name.split("_")[0]
+            res = {"task_id": tk, "repeat": r, "solved": g == "G3" or (g == "G2" and tk == "A"),
+                   "proxy_usage": {"input_tokens": 100}, "actor_wall": 1.0, "final_rlimit": 1.0}
+            done[(str(out), tk, r)] = res
+            items.append(res)
+        return batch.Results(items, [], None, done)
+
+    saved = (groups.se.pruner_key, groups.le.run_learn, groups.le.compose, groups.le.config_dir, groups.batch.prepare_out,
+             groups.batch.run_jobs, groups.ep.kernel_hash, groups.post_hoc, sys.argv)
+    groups.se.pruner_key = lambda p_, v_: "ph"
+    groups.le.run_learn = fake_learn
+    groups.le.compose = fake_compose
+    groups.le.config_dir = lambda d: Path(f"/cfg/{d.name}")
+    groups.batch.prepare_out = lambda c, ids, reps, o, **kw: prepared.append((c.name, o.name, list(reps)))
+    groups.batch.run_jobs = fake_run_jobs
+    groups.ep.kernel_hash = lambda: "kh"
+    groups.post_hoc = lambda res, epd, pr, v, root: (ph_calls.append((sorted(epd), root.name)),
+                                                    {"per_episode": {}, "n": 0})[1]
+    sys.argv = ["groups", "--state", str(state), "--tag", "m2", "--groups", "G2,G3,G4", "--cap-usd", "10",
+                "--tasks", "A,B,C", "--reps", "100", "101"]
+    try:
+        groups.main()
+    finally:
+        (groups.se.pruner_key, groups.le.run_learn, groups.le.compose, groups.le.config_dir, groups.batch.prepare_out,
+         groups.batch.run_jobs, groups.ep.kernel_hash, groups.post_hoc, sys.argv) = saved
+    s = json.loads((run / "groups/m2/summary_deepseek-v4-pro.json").read_text())
+    check(s["configs"]["G2"] == ["/cfg/composed_G2_s0", "/cfg/composed_G2_s1"] and isinstance(s["configs"]["G4"], str),
+          f"configs {s['configs']}")
+    check(("composed_G3_s0", "G3_composed_G3_s0", [100]) in prepared and
+          ("composed_G3_s1", "G3_composed_G3_s1", [101]) in prepared, f"prepare_out {prepared}")
+    by = {(j[1].name, j[2], j[3]) for j in jobs_seen}
+    check(("G2_composed_G2_s0", "A", 100) in by and ("G2_composed_G2_s1", "A", 101) in by
+          and not any(o.endswith("_s1") and r == 100 for o, _, r in by), "a rep ran with the wrong sample")
+    check(len(jobs_seen) == 3 * 2 * 3, f"jobs {len(jobs_seen)}")
+    c = s["G3_vs_G2"]
+    check(c["pairs"] == 6 and c["wins"] == 4 and "refused" not in c, f"pooled G3 vs G2 {c}")
+    check(s["G3_vs_G2_samples"]["delta_solved"] == [2, 2] and s["G3_vs_G2_samples"]["same_sign_delta_solved"],
+          f"per sample {s['G3_vs_G2_samples']}")
+    check(len(s["learned"]["G2"]) == 2 and s["learned"]["G2"][0]["pair_id"] == s["learned"]["G3"][0]["pair_id"]
+          and s["learned"]["G2"][0]["pair_id"] != s["learned"]["G2"][1]["pair_id"], "pair ids")
+    check(n[0] == 4, f"learn runs {n[0]}")
+    check(sorted(ph_calls) == [([100, 101], "G2"), ([100, 101], "G3"), ([100, 101], "G4")], f"post-hoc {ph_calls}")
+    check(s["rep_sample"] == {"100": 0, "101": 1} and s["slots_rerun_whole"] == [], "rep/sample map")
+
 
 def main() -> int:
     tests = [v for k, v in globals().items() if k.startswith("test_") and callable(v)]

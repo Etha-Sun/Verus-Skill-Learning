@@ -29,18 +29,26 @@ R3 revisions (accounting review):
   per task; summarize() uses the keys usable in every group;
 - HANDOFF decision 50 (stage-3 prerequisites, 2026-12-11): the queue is task-major (all reps of
   a task, each with every group, before the next task), so a spend-cap stop leaves whole tasks
-  run, not a first rep of every task; a comparison drops the tasks with fewer than 2 usable
-  pairs (listed in dropped_tasks; the cap stops by queue position, infra errors are retried
-  regardless of the outcome, so neither depends on a result) and is refused when no task is
-  left; each model has its own usage log (batch.run_jobs: episodes/usage.jsonl for deepseek-v4-pro,
-  episodes/usage__MODEL.jsonl otherwise), priced at that model's prices;
+  run, not a first rep of every task. A comparison drops the tasks with fewer than 2 usable
+  pairs (listed in dropped_tasks) and is refused when no task is left; the comparison without
+  the drop is reported next to it (no_drop). The drop is not fully outcome-free (review D50
+  F4): an infra error is more likely in a long (unsolved) episode, and where the cap stops
+  depends on what the running episodes cost; both are small, so the summary also counts the
+  infra retries per group. A slot (task, rep) whose groups did not all finish in an earlier
+  run is rerun whole (reset_incomplete_slots), so no slot pairs an old episode with a new one.
+  Within a slot G2 and G3 alternate which goes first (by task and rep). Each model has its own
+  usage log (batch.run_jobs: episodes/usage.jsonl for deepseek-v4-pro, usage__MODEL.jsonl
+  otherwise), priced at that model's prices;
 - decision 50 (symmetry audit F2, and one LLM sample per kind confounds the kind with the
-  sample): --learn-samples K (default 2) learned skills per kind; the k-th rep of every task
-  uses sample k mod K in G2 and in G3 (so every (task, rep) pair compares samples of the same
-  index), the comparisons pool the samples, summaries list each sample's own grid. The two
-  kinds of one sample are learned back to back (the order alternates with the sample); if
-  either fails or is void, neither is cached, so the two never come from different sessions,
-  CLI versions or days. learn runs on kind-neutral paths (learning_eval.run_learn);
+  sample): --learn-samples K (even, default 2) learned skills per kind; rep r uses sample
+  r mod K in G2 and in G3 (so every (task, rep) pair compares samples of the same index). The
+  pooled comparison is conditional on these K skills per kind (it does not cover the learning
+  procedure's sampling variance); the summary gives each sample's own G3 vs G2 (descriptive,
+  one rep per task) and whether their signs agree. G2 and G3 always run together (a run with
+  one of them is refused): the two kinds of one sample are learned back to back under a lock
+  (the order alternates with the sample) and carry one pair_id; if either fails, is void or
+  exits non-zero, neither is cached, and a cache hit needs both records with the same pair_id.
+  learn runs on kind-neutral paths without meta.json (learning_eval.run_learn);
 - post-hoc pruning reads edir/final_judged.rs (written by the kernel after the verdict and
   after the hook) as a regular file and requires its sha to equal the result's candidate_sha.
 
@@ -53,13 +61,14 @@ import argparse
 import hashlib
 import json
 import math
+import secrets
 import shutil
 import sys
 import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from kernel import batch, learning_eval as le, materials, paths, superopt_eval as se, tasks  # noqa: E402
+from kernel import batch, episode as ep, learning_eval as le, materials, paths, superopt_eval as se, tasks  # noqa: E402
 from kernel import sandbox as sbx  # noqa: E402
 
 GROUP_REP_MIN = 100  # the learning loop uses reps 0 and 1
@@ -71,22 +80,32 @@ def _skill(d: Path) -> str:
     return (sbx.read_regular(d / "SKILL.md") or "").strip()
 
 
-def _learned_ok(out: Path, info: Path) -> str | None:
-    """Why a cached learned dir cannot be used (None: usable)."""
+def _learned_ok(out: Path, info: Path) -> tuple[str | None, str | None]:
+    """(why a cached learned dir cannot be used or None, its pair_id)."""
     if not _skill(out):
-        return "no SKILL.md"
+        return "no SKILL.md", None
     if not info.exists():
-        return "no run record"
-    if json.loads(info.read_text()).get("void"):
-        return "void"
-    return None
+        return "no run record", None
+    try:
+        rec = json.loads(info.read_text())
+    except ValueError:
+        return "corrupt run record", None
+    if rec.get("void"):
+        return "void", None
+    if rec.get("rc") != 0:
+        return f"rc {rec.get('rc')}", None
+    return None, rec.get("pair_id")
 
 
 def learned_for(state: Path, mats: dict[str, Path], sample: int) -> dict[str, tuple[Path, dict]]:
-    """learning/learn of `state` on each kind's materials (mats: {"raw": dir, "min": dir}), sample
+    """learning/learn of `state` on both kinds' materials (mats: {"raw": dir, "min": dir}), sample
     `sample`, cached by content hash of (procedure, materials) and the sample index. Both kinds of
-    a sample are learned together (decision 50): if one is missing, both are relearned, back to
-    back; a failure of either leaves neither cached."""
+    a sample are learned together (decision 50), under a lock: unless both cached runs are usable
+    and carry the same pair_id, both are relearned, back to back; a failure of either (void, no
+    SKILL.md, non-zero exit) leaves neither cached."""
+    import fcntl
+    if set(mats) != {"raw", "min"}:
+        raise ValueError("raw and min are learned together (decision 50)")
     root = paths.RUN / "groups" / "learned"
     root.mkdir(parents=True, exist_ok=True)
     lh = le.tree_hash(state / "learning")
@@ -94,34 +113,44 @@ def learned_for(state: Path, mats: dict[str, Path], sample: int) -> dict[str, tu
     for kind, mat in mats.items():
         h = le.tree_hash(state / "learning", mat)
         spots[kind] = (h, root / f"{kind}_{h}_s{sample}", root / f"{kind}_{h}_s{sample}.json")
-    if any(_learned_ok(o, i) for _, o, i in spots.values()):
-        for _, o, i in spots.values():
-            shutil.rmtree(o, ignore_errors=True)
-            i.unlink(missing_ok=True)
-        order = sorted(mats) if sample % 2 == 0 else sorted(mats, reverse=True)
-        infos = {}
-        for kind in order:
-            h, o, _ = spots[kind]
-            infos[kind] = le.run_learn(state / "learning", mats[kind], o, root / f"scratch_{h}_s{sample}_{len(infos)}")
-            infos[kind]["t_end"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        bad = {k: ("void" if infos[k].get("void") else "no SKILL.md") for k in infos
-               if infos[k].get("void") or not _skill(spots[k][1])}
-        if bad:
-            for _, o, _i in spots.values():
+    with (root / ".lock").open("a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        st = {k: _learned_ok(o, i) for k, (_, o, i) in spots.items()}
+        pairs = {pid for _, pid in st.values()}
+        if any(why for why, _ in st.values()) or len(pairs) != 1 or None in pairs:
+            for _, o, i in spots.values():
                 shutil.rmtree(o, ignore_errors=True)
-            (root / f"failed_s{sample}_{int(time.time())}.json").write_text(json.dumps(infos, indent=1, default=str))
-            raise RuntimeError(f"learning sample {sample} failed ({bad}): the group would be G4; nothing cached")
-        for kind, (_, _, i) in spots.items():
-            i.write_text(json.dumps({**infos[kind], "order": order, "sample": sample}, indent=1))
+                i.unlink(missing_ok=True)
+            order = ["raw", "min"] if sample % 2 == 0 else ["min", "raw"]
+            pair_id = secrets.token_hex(6)
+            infos = {}
+            for kind in order:
+                h, o, _ = spots[kind]
+                infos[kind] = le.run_learn(state / "learning", mats[kind], o,
+                                           root / f"scratch_{h}_s{sample}_{len(infos)}")
+                infos[kind]["t_end"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            bad = {k: ("void" if v.get("void") else f"rc {v.get('rc')}" if v.get("rc") != 0 else "no SKILL.md")
+                   for k, v in infos.items() if v.get("void") or v.get("rc") != 0 or not _skill(spots[k][1])}
+            if bad:
+                for _, o, _i in spots.values():
+                    shutil.rmtree(o, ignore_errors=True)
+                (root / f"failed_s{sample}_{int(time.time())}.json").write_text(
+                    json.dumps(infos, indent=1, default=str))
+                raise RuntimeError(f"learning sample {sample} failed ({bad}): the group would be G4; nothing cached")
+            for kind, (_, _, i) in spots.items():
+                i.write_text(json.dumps({**infos[kind], "order": order, "sample": sample, "pair_id": pair_id},
+                                        indent=1))
     res = {}
     for kind, (h, o, i) in spots.items():
         leaks = materials.leak_check(o)  # R4 F11: no E/L human-proof line verbatim
         if leaks:
             raise RuntimeError(f"leak in learned {kind} (sample {sample}): {leaks[:3]}")
-        res[kind] = (o, {"dir": str(o), "hash": h, "sample": sample, "learning_hash": lh,
+        rec = json.loads(i.read_text())
+        res[kind] = (o, {"dir": str(o), "hash": h, "sample": sample, "learning_hash": lh, "pair_id": rec["pair_id"],
+                         "order": rec.get("order"), "t_end": rec.get("t_end"),
                          "materials": str(mats[kind]), "materials_hash": le.tree_hash(mats[kind]),
                          "skill_chars": len(_skill(o))})
-    if {"raw", "min"} <= set(res) and _skill(res["raw"][0]) == _skill(res["min"][0]):
+    if _skill(res["raw"][0]) == _skill(res["min"][0]):
         raise RuntimeError(f"learning sample {sample}: identical skills from raw and min materials")
     return res
 
@@ -130,22 +159,64 @@ def material_tasks(mat: Path) -> list[str]:
     return sorted(p.name for p in mat.iterdir() if p.is_dir()) if mat.exists() else []
 
 
-def _pick(x, reps: list[int], rep: int):
-    """A group's config / out dir for `rep`: one for all reps, or a list (learning samples):
-    the i-th rep in `reps` takes element i mod len."""
-    return x[reps.index(rep) % len(x)] if isinstance(x, list) else x
+def _pick(x, rep: int):
+    """A group's config / out dir for `rep`: one for all reps, or a list of K (learning samples):
+    rep r takes element r mod K (by value: a rep keeps its sample across calls)."""
+    return x[rep % len(x)] if isinstance(x, list) else x
 
 
 def interleave(cfgs: dict, outs: dict, ids: list[str], reps: list[int]) -> list[tuple]:
     """Jobs (config, out, task, rep): task-major (decision 50), the groups of one (task, rep)
-    consecutive, order rotated."""
-    order, jobs, k = list(cfgs), [], 0
-    for t in ids:
-        for rep in reps:
-            rot = order[k % len(order):] + order[:k % len(order)]
-            jobs += [(_pick(cfgs[g], reps, rep), _pick(outs[g], reps, rep), t, rep) for g in rot]
-            k += 1
+    consecutive. Slot (task i, rep j) takes the group order rotated by i + 2j; every other block
+    of len(groups) tasks uses the order with G2 and G3 exchanged. With 4 groups and 2 reps this
+    puts G2 before G3 in about half the slots of every rep and every group first about equally
+    often (review D50 N1: the plain rotation put G2 before G3 in every slot of rep 101)."""
+    order = list(cfgs)
+    mirror = list(order)
+    if "G2" in order and "G3" in order:
+        i2, i3 = order.index("G2"), order.index("G3")
+        mirror[i2], mirror[i3] = "G3", "G2"
+    n, jobs = len(order), []
+    for ti, t in enumerate(ids):
+        for ri, rep in enumerate(reps):
+            base = order if (ti // n) % 2 == 0 else mirror
+            j = (ti + 2 * ri) % n
+            rot = base[j:] + base[:j]
+            jobs += [(_pick(cfgs[g], rep), _pick(outs[g], rep), t, rep) for g in rot]
     return jobs
+
+
+def reset_incomplete_slots(outs: dict, ids: list[str], reps: list[int], reusable) -> list[list]:
+    """Decision 50 (review D50 F4): a slot (task, rep) where some groups have a stored result
+    the batch would reuse and others do not (a run stopped by the spend cap, an infra error) is
+    rerun whole: the stored results of every group of that slot are set aside, so no pair
+    compares an episode of an earlier time window with a fresh one. reusable(out, task, rep)."""
+    reset = []
+    for t in ids:
+        for r in reps:
+            have = {g: reusable(_pick(o, r), t, r) for g, o in outs.items()}
+            if any(have.values()) and not all(have.values()):
+                for g, o in outs.items():
+                    od = _pick(o, r)
+                    e = od / tasks.edir_name(t, r)
+                    if e.exists():
+                        batch.set_aside(od, e, "stale", "slot incomplete across groups (decision 50)")
+                reset.append([t, r])
+    return reset
+
+
+def check_groups(gs: list[str], reps: list[int], k: int) -> None:
+    """Refuse group / rep / sample settings that break the pairing (decision 50)."""
+    if ("G2" in gs) != ("G3" in gs):
+        raise SystemExit("G2 and G3 run together (decision 50): their skills are learned as one pair")
+    if len(set(reps)) != len(reps):
+        raise SystemExit("duplicate reps")
+    if "G2" in gs:
+        if k < 1 or k % 2:
+            raise SystemExit("--learn-samples must be even (decision 50: both kinds go first equally often)")
+        per = [sum(1 for r in reps if r % k == i) for i in range(k)]
+        if len(set(per)) != 1:
+            raise SystemExit(f"reps {reps} do not give every learning sample the same number of reps ({per})")
 
 
 def _prune(pruner: Path, verifier: Path | None, key: str, task_id: str, text: str, d: Path) -> dict:
@@ -201,7 +272,7 @@ def summarize(groups: dict) -> dict:
     """Per-group statistics on the (task, rep) keys usable in every group (paired grid)."""
     allk = set().union(*[set(r) for r in groups.values()]) if groups else set()
     common = sorted(k for k in allk if all(not le._bad(res.get(k)) for res in groups.values()))
-    out = {"_grid": {"keys_requested": len(allk), "keys_usable_in_all": len(common),
+    out = {"_grid": {"keys_requested": len(allk), "keys_usable_in_all": len(common), "keys": "usable in every group",
                      "incomplete": len(common) < len(allk),
                      "unusable_by_group": {g: len(le.incomplete(res)) + len(allk - set(res))
                                            for g, res in groups.items()}}}
@@ -209,7 +280,10 @@ def summarize(groups: dict) -> dict:
         rs = [res[k] for k in common]
         solved = [r for r in rs if r.get("solved")]
         pu = [r.get("proxy_usage") or {} for r in rs]
+        allr = [r for r in res.values() if isinstance(r, dict)]
         out[g] = {"episodes": len(rs), "solved": len(solved),
+                  "infra_retried": sum(1 for r in allr if r.get("infra_previous")),
+                  "infra_extra_attempts": sum(len(r.get("infra_previous") or []) for r in allr),
                   "input_tokens_per_solved": sum(le.tokens(r) for r in rs) / len(solved) if solved else None,
                   "actor_wall_per_solved": sum(r["actor_wall"] for r in rs) / len(solved) if solved else None,
                   "gm_final_rlimit_solved": gm([r.get("final_rlimit") for r in solved]),
@@ -234,7 +308,10 @@ def paired(x: dict, y: dict) -> dict:
                    {k: v for k, v in y.items() if k[0] not in dropped})
     c.update(dropped_tasks=dropped, n_dropped_tasks=len(dropped),
              before_drop={k: whole[k] for k in ("pairs", "n_tasks", "reps_per_task_min", "incomplete",
-                                                "n_incomplete", "incomplete_reasons")})
+                                                "n_incomplete", "incomplete_reasons")},
+             no_drop={k: whole[k] for k in ("pairs", "n_tasks", "cand_solved", "inc_solved", "delta_solved", "wins",
+                                            "losses", "both_solved", "token_wins", "token_losses",
+                                            "median_token_ratio_both", "gm_rlimit_ratio_both")})
     if not c["pairs"] or c["reps_per_task_min"] < MIN_REPS:
         return {"refused": f"no task with {MIN_REPS} usable reps in both groups",
                 **{k: c[k] for k in ("pairs", "n_tasks", "reps_per_task_min", "reps_per_task_hist", "incomplete",
@@ -276,10 +353,8 @@ def main() -> None:
     cfgs, learned = {}, {}
     if "G1" in gs:
         cfgs["G1"] = a.g1_config.resolve()
-    K = max(1, a.learn_samples)
-    if len(a.reps) % K:
-        raise SystemExit(f"--learn-samples {K} must divide the number of reps ({len(a.reps)}): every sample "
-                         "gets the same number of reps")
+    K = a.learn_samples
+    check_groups(gs, a.reps, K)
     lgs = [(g, kind, mat) for g, kind, mat in (("G2", "raw", rawd), ("G3", "min", mind)) if g in gs]
     if lgs:
         mats = {kind: mat for _, kind, mat in lgs}
@@ -302,11 +377,22 @@ def main() -> None:
         cl = cfgs[g] if isinstance(cfgs[g], list) else [cfgs[g]]
         ol = outs[g] if isinstance(outs[g], list) else [outs[g]]
         for i, (c, o) in enumerate(zip(cl, ol)):
-            mine = [r for r in a.reps if _pick(outs[g], a.reps, r) == o]
+            mine = [r for r in a.reps if _pick(outs[g], r) == o]
             batch.prepare_out(c, ids, mine, o, budget=BUDGET, model=a.model, effort=EFFORT,
                               label=f"{label} [{g}]" + (f" [sample {i}]" if isinstance(cfgs[g], list) else ""))
     (gdir / "configs.json").write_text(json.dumps({g: ([str(x) for x in c] if isinstance(c, list) else str(c))
                                                    for g, c in cfgs.items()}, indent=1))
+    kh = ep.kernel_hash()
+
+    def reusable(o: Path, t: str, r: int) -> bool:
+        txt = sbx.read_regular(o / tasks.edir_name(t, r) / "result.json")
+        try:
+            res0 = json.loads(txt) if txt else None
+        except ValueError:
+            return False
+        return res0 is not None and batch.reuse_refusal(res0, kernel_hash=kh, model=a.model, effort=EFFORT,
+                                                        budget=BUDGET) is None
+    reset = reset_incomplete_slots(outs, ids, a.reps, reusable)
     rr = batch.run_jobs(interleave(cfgs, outs, ids, a.reps), edirs, workers=a.workers, budget=BUDGET,
                         model=a.model, effort=EFFORT, label=label, cap_usd=a.cap_usd)
     why = "spend cap" if rr.stopped else "not run"
@@ -314,26 +400,37 @@ def main() -> None:
     res = {g: le.keyed([r for (o, _, _), r in rr.done.items() if o in gouts[g]], ids, a.reps, why)
            for g in cfgs}
     summ = {"tag": a.tag, "model": a.model, "reps": a.reps, "n_tasks": len(ids), "complete": rr.complete,
-            "batch_status": rr.status(), "learn_samples": K,
-            "rep_sample": {str(r): a.reps.index(r) % K for r in a.reps},
+            "batch_status": rr.status(), "learn_samples": K, "slots_rerun_whole": reset,
+            "rep_sample": {str(r): r % K for r in a.reps} if "G2" in cfgs else None,
             "configs": {g: ([str(x) for x in c] if isinstance(c, list) else str(c)) for g, c in cfgs.items()},
             "episodes": {g: ([str(x) for x in o] if isinstance(o, list) else str(o)) for g, o in outs.items()},
             "learned": learned, "groups": summarize(res)}
     for x, y in (("G3", "G2"), ("G3", "G4"), ("G2", "G4"), ("G4", "G1"), ("G3", "G1"), ("G2", "G1")):
         if x in res and y in res:
             summ[f"{x}_vs_{y}"] = paired(res[x], res[y])
-    if K > 1 and "G2" in res and "G3" in res:
+    if "G2" in res and "G3" in res:
         # descriptive only (one rep per task per sample): does the sign hold within each sample?
+        # (review D50 F5: the pooled test is conditional on these K skills per kind)
+        per = []
         for i in range(K):
-            rs = [r for r in a.reps if a.reps.index(r) % K == i]
+            rs = [r for r in a.reps if r % K == i]
             sub = lambda d: {k: v for k, v in d.items() if k[1] in rs}  # noqa: E731
-            summ[f"G3_vs_G2_sample{i}_descriptive"] = le.compare(sub(res["G3"]), sub(res["G2"]))
+            per.append(summ.setdefault(f"G3_vs_G2_sample{i}_descriptive", le.compare(sub(res["G3"]), sub(res["G2"]))))
+        sg = lambda xs: {(x > 0) - (x < 0) for x in xs if x is not None}  # noqa: E731
+        ds = [c["delta_solved"] for c in per]
+        tr = [c["median_token_ratio_both"] for c in per]
+        summ["G3_vs_G2_samples"] = {
+            "delta_solved": ds, "median_token_ratio_both": tr,
+            "same_sign_delta_solved": len(sg(ds)) == 1,
+            "same_side_token_ratio": len(sg([None if x is None else x - 1.0 for x in tr])) == 1,
+            "skill_chars": {g: [v["skill_chars"] for v in learned.get(g, [])] for g in ("G2", "G3")},
+            "scope": f"the pooled G3_vs_G2 test is conditional on these {K} learned skills per kind"}
     ph_res = {}
     for g in ("G4", "G3", "G2"):
         if g in res:
-            epd = {r: _pick(outs[g], a.reps, r) for r in a.reps}
+            epd = {r: _pick(outs[g], r) for r in a.reps}
             ph_res[g] = summ[f"{g}_posthoc_pruned"] = post_hoc(res[g], epd, pruner, verifier,
-                                                               gdir / "posthoc" / g)
+                                                               gdir / f"posthoc{suffix}" / g)
     if "G3" in ph_res and "G2" in ph_res:
         summ["G3_vs_G2_posthoc_pruned"] = posthoc_paired(ph_res["G3"], ph_res["G2"])
     (gdir / f"summary_{a.model}.json").write_text(json.dumps(summ, indent=1, default=str))
