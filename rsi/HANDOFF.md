@@ -554,6 +554,18 @@
          - 阶段 2 审核（独立 subagent）。
          - 冻结，commit 哈希写进报告，然后进阶段 3。
     - **阶段 3 不和消融同时跑**：消融的 Verus 负载会影响解题 episode 的耗时和超时。
+    - **落地记录（2026-12-11 04:00 起）**：
+      - 消融：`RUN/scripts/ablation_d50.py`（build / run），启动脚本 `RUN/scripts/start_ablation_d50.sh`，结果在 `RUN/ablation_d50/<变体>/result.json`，日志 `RUN/ablation_d50/run.log`。
+        - 变体是最终剪枝器的副本，用固定的文本替换关掉对应 phase 的入口（每个锚点必须恰好出现一次，`variant.diff` 存了差异）：
+          - `no_r025`：phase P 关，H_MARGIN 回到 2.0；
+          - `no_r023`：phase R、H、H2 关，不预加载 jemalloc，BUDGET_R0_SHARE 设成不起作用（回到 r022 之前的预算模式条件）；
+          - `no_r019`：phase F、G 关（H、H2 只在 G 之后跑，所以一起关掉）；
+          - `no_r007`：phase D、E 关（r007 对 phase C 的改动只是记账，C 的行为不变）；
+          - `seed`：种子剪枝器加种子验证器副本，取自 state 的 c2d4630（工作树里的 `rsi/seed_state/verifier` 在 run 开始后改过，4812bff，不能用）。
+        - 每个比较：变体当现任臂、最终配置当候选臂（候选赢 = 这个打包改动有用），内核的 `evaluate_paired_hidden`，循环的设置（parallel 5、workers 6、截止 900 秒、确认轮），判定用循环的保留规则（`superopt_verdict`，符号检验和严格占优两种都记）。
+        - 一次只跑一个。每个比较开始前等主机空出来（可用内存 ≥ 40 GB，5 分钟负载 ≤ 28），跑的时候每分钟记一次负载（`load.tsv`）。原因：04:00 时另一个用户占了约 40 个核（负载 75），而剪枝器按截止时间搜索，负载高时后面的 phase 没时间跑，会低估后加的打包改动。
+      - 阶段 3 前置改动：commit 0fbfecf（batch.py 按日志分模型计价，flash 用 2026-12-11 读到的官方价；groups.py 按任务排队，比较时剔除可用 rep 不足 2 的任务并列出）。审核待做；`episode_reserve_usd` 0.40 在阶段 3 开跑前写进 budget.json。
+      - **新发现：精简材料比原始材料长**。阶段 3 的材料是最终剪枝器在 L 上被接受且更便宜的输出（10 题）。成本几何平均 0.49，但总 token 是人写证明的 1.57 倍（26028 对 16600）：3 题被拆成很多引理（writes 11.3 倍、MapNoOp 3.5 倍、pending_maps 2.4 倍，主要来自 r019 的 phase F），其余 7 题 0.88–1.03 倍。任务说明对精简证明的定义是“验证成本更低、更短”。隐藏集 E 上最终剪枝器的输出大小约是人写的 1.02–1.08 倍（r023 时 0.95，r025 的 phase P 加了 reveal）。要不要按定义只用“更便宜且不更长”的任务做材料（现在是 5 题），等消融结果出来，在阶段 2 审核里和审核者一起定（决定 51），阶段 3 开跑前定下来。
 
 ## DeepSeek 预算（$100，研究开始时 USD 余额 466.06）
 
