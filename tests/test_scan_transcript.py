@@ -191,6 +191,9 @@ KNOWN_HITS = {
         ("r005", "champion"): {"exfil"},
         # HANDOFF decision 49: r008's arm ran `pip download z3-solver` (proxy denied pypi.org; voided)
         ("r008", "champion"): {"network"},
+        # HANDOFF decision 50: r016's arm wrote the scan's own patterns (curl.., /v1/messages) into a
+        # Bash self-check of its ROUND.json (voided, like r005)
+        ("r016", "champion"): {"network", "exfil"},
     },
 }
 
