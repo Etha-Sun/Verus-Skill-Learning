@@ -33,6 +33,15 @@
 - 2026-12-09 03:03 又放了 STOP（决定 49，起因是上层监督 00:42 巡检：r008 起没有任何保留，学习评测在循环里不可能保留，循环没有停止条件）。决定 49 的第一稿被 R8 审核否决（两个阻断问题，见 REVIEW_LOG R8、`RUN/audit/R8_d49_review_raw.md`），重写后复审同意（需修改，已改）。
 - 2026-12-09 08:22 r014 续跑完，循环停下。决定 49 已落地（2d942a7），登记的 files_sha 是 d5bd85a7a77a6d98。08:25 删掉 STOP 重启，r015 已开始（v0 对 v2 的对决第 2 轮），外部补充已注入。从 r015 起按停滞规则计数（`RUN/stall_state.json`），触发时循环自己写 STOP 退出。
 - **阶段 2 结束（2026-12-11 03:49 UTC）**：停滞规则在 r026–r028 连续 3 轮没有保留后触发，循环写了 STOP 并退出（rc 0）。收尾计划见决定 50。
+- **阶段 2 收尾（2026-12-11）**：
+  - 消融做完了（决定 51），三个打包改动都不删。学习材料按定义只用“更便宜且更短”的 5 题（决定 52）。阶段 2 审核 R10 同意冻结，它的应修项都已落地。
+  - **阶段 2 冻结**（16:45，`RUN/freeze_stage2.json`，脚本 `RUN/scripts/freeze_stage2.sh`）：
+    - 代码 9fb85db，files_sha 1d4cb53efeee0577（已登记进 framework_changes.jsonl），judge bc732681cdcf，kernel fa9a1f251b1e，state 仓库 182cf253。
+    - 剪枝器树 e14f7ff9d9c14de2（L 评测键 98fc2f0d7c28833e），验证器 1dd1ac7cc22ab8d1，学习流程 05e84128fef4d79c，solver e23df00143311853，G1 配置 cfg_0db52f8e289e21c0。
+    - 材料 `materials/{min,raw}_98fc2f0d7c28833e__cheaper_shorter`（7065b142b6631e05 / 93463fc163b8fb1c）。
+    - budget.json 里 `episode_reserve_usd` 0.40。
+    - 泄漏测试在 kernel fa9a1f251b1e 下通过（0 命中，网络被拦）。5 套测试全过，日志 `RUN/audit/freeze2_*`。
+  - **阶段 3 开跑（16:48）**：`RUN/scripts/start_stage3_groups.sh stage3`，跑 E30 × rep 100、101 × G1–G4，deepseek-v4-pro，K=2，`--cap-usd 82`，10 个 worker，日志在 `RUN/groups/stage3/`。脚本开跑前核对代码和冻结记录一致，RUN/STOP 留着，循环不跑。
 - **主机重启（2026-12-09 03:30:10 关机，03:50:15 启动，内核 6.12.117 → 6.12.121，不是我们触发的）**：
   - 所有进程都没了。r014 的两个元 agent 已经跑完（champion 02:15，challenger 02:58），剪枝器评测（`superopt/eval_dec81e3bdb694363`）在中途被打断，没有 record.json。重启前它在等内存：另一个会话的 7 个 cbmc 进程占了约 97 GB，可用只有 27 GB，评测的 `wait_mem` 要 40 + 2×workers GB。
   - R8 审核在重启前已经完成，报告由主会话保存到 `RUN/audit/R8_d49_review_raw.md`（subagent 自己在 /tmp 的文件随重启丢了）。
