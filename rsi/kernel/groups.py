@@ -344,11 +344,14 @@ def main() -> None:
     gdir.mkdir(parents=True, exist_ok=True)
     pruner, verifier = state / "superopt", state / "verifier"
     ph = se.pruner_key(pruner, verifier)
-    mind, rawd = paths.RUN / "materials" / f"min_{ph}", paths.RUN / "materials" / f"raw_{ph}"
+    mind, rawd = materials.dirs(paths.RUN, ph)
     if not mind.exists() or not rawd.exists():
         raise SystemExit("materials for the frozen pruner missing; build them with loop.build_min_materials()")
-    if material_tasks(mind) != material_tasks(rawd):
-        raise SystemExit("raw and min materials cover different tasks")
+    try:  # review D51 D52-3: the dirs hold exactly what materials.RULE selects from the L evaluation
+        sup = json.loads((paths.RUN / "superopt" / f"eval_{ph}" / "summary.json").read_text())
+        materials.check(mind, rawd, sup["per_task"])
+    except (OSError, KeyError, ValueError) as e:
+        raise SystemExit(f"materials do not match rule {materials.RULE}: {e}")
     ids = tasks.splits()[a.tasks] if a.tasks in tasks.splits() and a.tasks != "H" else a.tasks.split(",")
     cfgs, learned = {}, {}
     if "G1" in gs:

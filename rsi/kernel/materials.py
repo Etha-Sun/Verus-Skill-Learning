@@ -7,8 +7,8 @@ the only difference is whether the proof was minimized:
   MAT/<kind>/<task_id>/proof.rs   full verified file (human, or minimized)
   MAT/<kind>/<task_id>/target.rs  the target function only
   MAT/<kind>/<task_id>/meta.json  rlimit / tokens of this proof
-kind = "raw" (human proof) or "min" (incumbent pruner output, only tasks where
-it was accepted; raw is restricted to the same tasks).
+kind = "raw" (human proof) or "min" (incumbent pruner output); raw is restricted
+to the same tasks. Which tasks: RULE below (HANDOFF decision 52).
 
 Leak check (R3 revision): nothing the solver gets may contain a line of an E human
 proof or of the solver's own earlier E answers; outside learned skills, not even a
@@ -27,6 +27,36 @@ from . import paths, tasks
 
 sys.path.insert(0, str(paths.REPO / "scripts/proof_time"))
 from proof_guard import items, strip_comments  # noqa: E402
+
+
+# HANDOFF decision 52 (2026-12-11): the task spec defines a minimized proof as one the pipeline made
+# cheaper to check AND shorter, and asks groups 2 and 3 for the same amount of data. Min materials are
+# the pruner's L outputs that are accepted, cheaper and shorter than the human proof (size rule of
+# superopt_eval: tokens without comments); raw materials are the same tasks' human proofs. The rule
+# is part of the directory name, so materials built under another rule are never reused.
+RULE = "cheaper_shorter"
+
+
+def selected(per_task: dict) -> list[str]:
+    """Tasks of a pruner's L evaluation (summary per_task) that RULE admits as materials."""
+    return sorted(t for t, v in per_task.items()
+                  if v.get("accepted") and v.get("improved", True)
+                  and v.get("ratio_vs_human", 1.0) < 1.0 and v.get("size_ratio_vs_human", 1.0) < 1.0)
+
+
+def dirs(run: Path, pruner: str) -> tuple[Path, Path]:
+    """(min, raw) material dirs of pruner key `pruner` under RULE."""
+    return run / "materials" / f"min_{pruner}__{RULE}", run / "materials" / f"raw_{pruner}__{RULE}"
+
+
+def check(mind: Path, rawd: Path, per_task: dict) -> list[str]:
+    """Both dirs hold exactly the tasks RULE selects from `per_task`; returns them."""
+    want = selected(per_task)
+    for d in (mind, rawd):
+        have = sorted(q.name for q in d.iterdir() if q.is_dir()) if d.exists() else []
+        if have != want:
+            raise ValueError(f"{d.name}: tasks {have} != rule {RULE} {want}")
+    return want
 
 
 def target_region(text: str, task_id: str) -> str:

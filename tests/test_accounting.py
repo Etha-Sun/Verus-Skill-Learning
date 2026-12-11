@@ -885,6 +885,30 @@ def test_groups_pairing_rules():
     check((outs["G2"][0] / tasks.edir_name("A", 100) / "result.json").exists(), "a complete slot was reset")
 
 
+def test_material_rule():
+    """HANDOFF decision 52: min materials = accepted, cheaper AND shorter than the human proof;
+    the rule names the dirs; check() refuses dirs whose tasks differ from the rule's."""
+    from kernel import materials as m
+    pt = {"short": {"accepted": True, "improved": True, "ratio_vs_human": 0.6, "size_ratio_vs_human": 0.97},
+          "long": {"accepted": True, "improved": True, "ratio_vs_human": 0.3, "size_ratio_vs_human": 1.03},
+          "same_size": {"accepted": True, "improved": True, "ratio_vs_human": 0.3, "size_ratio_vs_human": 1.0},
+          "costlier": {"accepted": True, "improved": False, "ratio_vs_human": 1.01, "size_ratio_vs_human": 0.9},
+          "rejected": {"accepted": False, "improved": False, "ratio_vs_human": 1.0, "size_ratio_vs_human": 0.5},
+          "no_size": {"accepted": True, "improved": True, "ratio_vs_human": 0.5}}
+    check(m.selected(pt) == ["short"], f"rule selects {m.selected(pt)}")
+    mind, rawd = m.dirs(TMP / "rule_run", "pk")
+    check(mind.name == f"min_pk__{m.RULE}" and rawd.name == f"raw_pk__{m.RULE}", "rule not in the dir names")
+    for d in (mind, rawd):
+        (d / "short").mkdir(parents=True, exist_ok=True)
+    check(m.check(mind, rawd, pt) == ["short"], "check")
+    (mind / "long").mkdir()
+    try:
+        m.check(mind, rawd, pt)
+        check(False, "check accepted a task outside the rule")
+    except ValueError:
+        pass
+
+
 def test_groups_main_two_samples():
     """review D50 F6: groups.main end to end with K=2 learning samples (everything that would
     spend money or call claude stubbed): configs and out dirs per sample, reps per sample, the
@@ -892,9 +916,13 @@ def test_groups_main_two_samples():
     run = setup_run()
     for kind in ("min", "raw"):
         for tk in ("A", "B", "C"):
-            d = run / "materials" / f"{kind}_ph" / tk
+            d = run / "materials" / f"{kind}_ph__{groups.materials.RULE}" / tk
             d.mkdir(parents=True, exist_ok=True)
             (d / "proof.rs").write_text(f"{kind} {tk}\n")
+    ok = {"accepted": True, "improved": True, "ratio_vs_human": 0.5, "size_ratio_vs_human": 0.9}
+    (run / "superopt/eval_ph").mkdir(parents=True, exist_ok=True)
+    (run / "superopt/eval_ph/summary.json").write_text(json.dumps(
+        {"pruner": "ph", "per_task": {"A": ok, "B": ok, "C": ok, "D": dict(ok, size_ratio_vs_human=1.2)}}))
     state = TMP / "mstate"
     (state / "learning").mkdir(parents=True, exist_ok=True)
     (state / "learning/learn").write_text("#!/bin/sh\n")

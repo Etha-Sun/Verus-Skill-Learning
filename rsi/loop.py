@@ -680,12 +680,13 @@ def eval_verifier(wt: Path, ad: Path) -> dict:
 
 
 def build_min_materials(sup: dict) -> tuple[Path, Path]:
-    """Materials from the incumbent pruner's outputs that are accepted and not costlier
-    than their input (min), and the same tasks' human proofs (raw)."""
+    """Materials from the incumbent pruner's outputs that materials.RULE admits (accepted, cheaper
+    and shorter than the human proof; HANDOFF decision 52) (min), and the same tasks' human
+    proofs (raw)."""
     d = Path(RUN / "superopt" / f"eval_{sup['pruner']}")
-    mind, rawd = RUN / "materials" / f"min_{sup['pruner']}", RUN / "materials" / f"raw_{sup['pruner']}"
-    if not mind.exists():
-        acc = [t for t, v in sup["per_task"].items() if v.get("accepted") and v.get("improved", True)]
+    mind, rawd = materials.dirs(RUN, sup["pruner"])
+    if not mind.exists() or not rawd.exists():
+        acc = materials.selected(sup["per_task"])
         materials.build(mind, {t: (d / f"{t}.rs").read_text() for t in acc},
                         {t: sup["per_task"][t] for t in acc})
         materials.build(rawd, {t: se.human_text(t) for t in acc}, {t: {"ratio_vs_human": 1.0} for t in acc})
